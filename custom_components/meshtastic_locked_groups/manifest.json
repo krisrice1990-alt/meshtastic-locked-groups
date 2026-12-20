@@ -1,0 +1,1 @@
+{"after_dependencies": ["meshtastic"], "codeowners": [], "config_flow": true, "documentation": "https://github.com/krisrice1990-alt/meshtastic-locked-groups", "domain": "meshtastic_locked_groups", "integration_type": "hub", "iot_class": "local_push", "name": "Meshtastic Locked Groups", "requirements": ["cryptography>=42.0.0"], "version": "0.2.0"}

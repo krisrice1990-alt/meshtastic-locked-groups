@@ -1,0 +1,82 @@
+create_group:
+  fields:
+    name:
+      required: true
+      selector:
+        text: {}
+
+add_member:
+  fields:
+    group_tag:
+      required: true
+      selector:
+        text: {}
+    name:
+      required: true
+      selector:
+        text: {}
+    node_id:
+      required: false
+      selector:
+        number:
+          min: 0
+          mode: box
+    user_id:
+      required: false
+      selector:
+        text: {}
+
+revoke_member:
+  fields:
+    group_tag:
+      required: true
+      selector:
+        text: {}
+    member_id:
+      required: true
+      selector:
+        number:
+          min: 1
+          mode: box
+    rotate_key:
+      required: false
+      default: true
+      selector:
+        boolean: {}
+
+rotate_group_key:
+  fields:
+    group_tag:
+      required: true
+      selector:
+        text: {}
+
+send_group_message:
+  fields:
+    group_tag:
+      required: true
+      selector:
+        text: {}
+    text:
+      required: true
+      selector:
+        text:
+          multiline: true
+
+send_plain_message:
+  fields:
+    channel_kind:
+      required: true
+      selector:
+        select:
+          options:
+            - public
+            - emergency
+    text:
+      required: true
+      selector:
+        text:
+          multiline: true
+
+list_groups:
+  fields: {}

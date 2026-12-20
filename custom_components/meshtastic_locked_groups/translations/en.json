@@ -1,0 +1,135 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "Meshtastic Locked Groups is already set up."
+    },
+    "error": {
+      "channels_must_differ": "The private transport channel must be a different slot from public/emergency. Public and emergency may share one slot.",
+      "invalid_node_list": "Enter node numbers separated by commas.",
+      "invalid_channel_list": "Fallback channels must be slot numbers 0-7, comma-separated.",
+      "fallback_overlaps": "Fallback slots must be different from public, emergency, and transport slots."
+    },
+    "step": {
+      "user": {
+        "data": {
+          "authorized_emergency_nodes": "Node numbers allowed to send emergency warnings (comma separated)",
+          "emergency_channel": "Emergency channel slot",
+          "gateway_node_id": "Gateway node number (optional, locks this to one gateway)",
+          "history_size": "Messages kept per history",
+          "public_channel": "Public channel slot",
+          "transport_channel": "Private transport channel slot",
+          "fallback_channels": "Public fallback channel slots (comma-separated)"
+        },
+        "description": "Channel numbers are the gateway radio's own slots (0-7). Public and emergency are both public, so they can share one slot; emergency warnings carry an EMERGENCY: prefix and are sorted into the emergency block. The transport channel must be a private channel with its own key; every locked group travels on it as app-locked envelopes.",
+        "title": "Meshtastic Locked Groups",
+        "data_description": {
+          "fallback_channels": "Spare gateway slots set to common public channels, default LongFast first. A stock device on one of these by mistake is still picked up into public chat and rebroadcast onto the real public channel. The gateway radio itself must have these channels set up in those slots."
+        }
+      }
+    }
+  },
+  "options": {
+    "error": {
+      "channels_must_differ": "The private transport channel must be a different slot from public/emergency. Public and emergency may share one slot.",
+      "invalid_node_list": "Enter node numbers separated by commas.",
+      "invalid_channel_list": "Fallback channels must be slot numbers 0-7, comma-separated.",
+      "fallback_overlaps": "Fallback slots must be different from public, emergency, and transport slots."
+    },
+    "step": {
+      "init": {
+        "data": {
+          "authorized_emergency_nodes": "Node numbers allowed to send emergency warnings (comma separated)",
+          "emergency_channel": "Emergency channel slot",
+          "gateway_node_id": "Gateway node number (optional, locks this to one gateway)",
+          "history_size": "Messages kept per history",
+          "public_channel": "Public channel slot",
+          "transport_channel": "Private transport channel slot",
+          "fallback_channels": "Public fallback channel slots (comma-separated)"
+        },
+        "title": "Meshtastic Locked Groups",
+        "data_description": {
+          "fallback_channels": "Spare gateway slots set to common public channels, default LongFast first. A stock device on one of these by mistake is still picked up into public chat and rebroadcast onto the real public channel. The gateway radio itself must have these channels set up in those slots."
+        }
+      }
+    }
+  },
+  "services": {
+    "add_member": {
+      "description": "Add a member and return their one-time provisioning bundle, which contains secrets. Give it to that member in person or by QR only. Admin only.",
+      "fields": {
+        "group_tag": {
+          "name": "Group tag"
+        },
+        "name": {
+          "name": "Member name"
+        },
+        "node_id": {
+          "name": "Member node number (optional)"
+        }
+      },
+      "name": "Add group member"
+    },
+    "create_group": {
+      "description": "Create a locked department/group. Admin only.",
+      "fields": {
+        "name": {
+          "name": "Group name"
+        }
+      },
+      "name": "Create locked group"
+    },
+    "list_groups": {
+      "description": "List groups and members with no secrets. Admin only.",
+      "fields": {},
+      "name": "List locked groups"
+    },
+    "revoke_member": {
+      "description": "Remove a member and rotate the group key so their app can no longer read or send. Admin only.",
+      "fields": {
+        "group_tag": {
+          "name": "Group tag"
+        },
+        "member_id": {
+          "name": "Member id"
+        },
+        "rotate_key": {
+          "name": "Rotate group key"
+        }
+      },
+      "name": "Revoke group member"
+    },
+    "rotate_group_key": {
+      "description": "Change the group key and send the new key, locked per member, to every remaining member. Admin only.",
+      "fields": {
+        "group_tag": {
+          "name": "Group tag"
+        }
+      },
+      "name": "Rotate group key"
+    },
+    "send_group_message": {
+      "description": "Send a message locked to one group. Admin or automation only.",
+      "fields": {
+        "group_tag": {
+          "name": "Group tag"
+        },
+        "text": {
+          "name": "Message"
+        }
+      },
+      "name": "Send locked group message"
+    },
+    "send_plain_message": {
+      "description": "Send a plain message on the public or emergency channel. Admin or automation only.",
+      "fields": {
+        "channel_kind": {
+          "name": "Channel"
+        },
+        "text": {
+          "name": "Message"
+        }
+      },
+      "name": "Send public or emergency message"
+    }
+  }
+}
