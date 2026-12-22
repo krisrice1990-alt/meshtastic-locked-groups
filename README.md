@@ -13,8 +13,10 @@ beside a Meshtastic node. They talk to each other over the mesh only.
 
 This page covers both parts, in order:
 
-1. **The integration** — Meshtastic Locked Groups (Home Assistant)
-2. **The app** — Mesh Messenger (Android, source in [`app/`](app/))
+1. [**The integration**](#1-the-integration) — Meshtastic Locked Groups (Home Assistant)
+2. [**The app**](#2-the-app) — Mesh Messenger (Android, source in [`app/`](app/))
+
+Then: [Limits](#limits-stated-plain) · [Policy and security](#policy-and-security) · [Support](#support)
 
 ---
 
@@ -75,6 +77,10 @@ after the join — never earlier ones. Leaving is announced and rotates
 the lock again.
 
 ### Install the integration
+
+You need: Home Assistant, the upstream Meshtastic integration, a
+gateway radio connected to Home Assistant, and the app below on each
+member's phone beside a Meshtastic node.
 
 1. Install the upstream Meshtastic integration in Home Assistant and
    connect your gateway radio.
