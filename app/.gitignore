@@ -1,0 +1,17 @@
+# Secrets — never commit
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+signing.properties
+.env
+.env.*
+credentials*
+*secret*
+# Build output
+build/
+*.apk
+*.aab
+*.dex
+*.class
