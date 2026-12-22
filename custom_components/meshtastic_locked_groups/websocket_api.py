@@ -16,6 +16,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
+from .dispatch import async_dispatch
 
 if TYPE_CHECKING:
     from . import LockedGroupsManager
@@ -61,8 +62,12 @@ def async_register_websocket_api(
             result.append({
                 "group_tag": group.tag_hex,
                 "name": group.name,
+                "body_id": group.body_id or group.tag_hex,
+                "body_name": group.body_name or group.name,
+                "kind": group.kind,
                 "epoch": group.epoch,
                 "member_id": member.member_id if member else None,
+                "my_role": member.role if member else None,
             })
         connection.send_result(msg["id"], {"groups": result})
 
@@ -141,6 +146,37 @@ def async_register_websocket_api(
             return
         connection.send_result(msg["id"], {"sent": True})
 
+    @websocket_api.websocket_command({
+        vol.Required("type"): f"{DOMAIN}/action",
+        vol.Required("action"): str,
+        vol.Optional("data"): dict,
+    })
+    @websocket_api.async_response
+    async def action(
+        hass_: HomeAssistant,
+        connection: websocket_api.ActiveConnection,
+        msg: dict,
+    ) -> None:
+        """Roles/applications/recovery/private-chat/audit actions.
+
+        Same dispatcher as the setup page; role checks server-side.
+        """
+        current = _manager(hass_)
+        if current is None:
+            connection.send_error(msg["id"], "not_loaded", "integration not loaded")
+            return
+        user = connection.user
+        try:
+            result = await async_dispatch(
+                current, user.id if user else None,
+                bool(user and user.is_admin), msg["action"],
+                msg.get("data") or {}, source="websocket")
+        except Exception as err:
+            connection.send_error(msg["id"], "action_failed", str(err))
+            return
+        connection.send_result(msg["id"], result)
+
+    websocket_api.async_register_command(hass, action)
     websocket_api.async_register_command(hass, list_groups)
     websocket_api.async_register_command(hass, my_groups)
     websocket_api.async_register_command(hass, history)

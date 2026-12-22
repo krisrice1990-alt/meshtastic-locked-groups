@@ -32,6 +32,9 @@ class Member:
     # Home Assistant user id this member logs in as from the app, if any.
     # A logged-in user may open only groups where they are a member.
     user_id: str | None = None
+    # Role inside this chat/body: "head" runs the body, "deputy" helps
+    # run it, "worker" only chats.  Home Assistant admins are above all.
+    role: str = "worker"
     revoked: bool = False
     seen_counters: list[int] = field(default_factory=list)
 
@@ -54,6 +57,7 @@ class Member:
             "secret": _b64(self.secret),
             "node_id": self.node_id,
             "user_id": self.user_id,
+            "role": self.role,
             "revoked": self.revoked,
             "seen_counters": self.seen_counters,
         }
@@ -66,6 +70,7 @@ class Member:
             secret=_unb64(data["secret"]),
             node_id=data.get("node_id"),
             user_id=data.get("user_id"),
+            role=str(data.get("role", "worker")),
             revoked=bool(data.get("revoked", False)),
             seen_counters=[int(c) for c in data.get("seen_counters", [])],
         )
@@ -82,6 +87,14 @@ class Group:
     previous_epoch: int | None = None
     previous_group_key: bytes | None = None
     members: dict[int, Member] = field(default_factory=dict)
+    # A body (club/department) can hold several rooms; every room is its
+    # own locked Group with its own key, sharing one body_id.  Heads of
+    # the body manage every room in it.  kind "private" is a locked
+    # one-to-one chat between two public users (a group of two).
+    body_id: str = ""
+    body_name: str = ""
+    kind: str = "group"
+    ended: bool = False
     downlink_counter: int = 0
     created_at: int = field(default_factory=lambda: int(time.time()))
 
@@ -94,12 +107,13 @@ class Group:
         return self.downlink_counter
 
     def add_member(
-        self, name: str, node_id: int | None = None, user_id: str | None = None
+        self, name: str, node_id: int | None = None, user_id: str | None = None,
+        role: str = "worker",
     ) -> Member:
         member_id = max(self.members, default=0) + 1
         member = Member(member_id=member_id, name=name,
                         secret=protocol.new_key(), node_id=node_id,
-                        user_id=user_id)
+                        user_id=user_id, role=role)
         self.members[member_id] = member
         return member
 
@@ -148,6 +162,10 @@ class Group:
             "group_tag": self.tag_hex,
             "name": self.name,
             "epoch": self.epoch,
+            "body_id": self.body_id or self.tag_hex,
+            "body_name": self.body_name or self.name,
+            "kind": self.kind,
+            "ended": self.ended,
             "created_at": self.created_at,
             "members": [
                 {
@@ -155,6 +173,7 @@ class Group:
                     "name": m.name,
                     "node_id": m.node_id,
                     "user_id": m.user_id,
+                    "role": m.role,
                     "revoked": m.revoked,
                 }
                 for m in sorted(self.members.values(), key=lambda m: m.member_id)
@@ -171,6 +190,10 @@ class Group:
             "previous_group_key": (
                 _b64(self.previous_group_key) if self.previous_group_key else None
             ),
+            "body_id": self.body_id,
+            "body_name": self.body_name,
+            "kind": self.kind,
+            "ended": self.ended,
             "downlink_counter": self.downlink_counter,
             "created_at": self.created_at,
             "members": [m.to_dict() for m in self.members.values()],
@@ -188,6 +211,10 @@ class Group:
                 _unb64(data["previous_group_key"])
                 if data.get("previous_group_key") else None
             ),
+            body_id=str(data.get("body_id", "")),
+            body_name=str(data.get("body_name", "")),
+            kind=str(data.get("kind", "group")),
+            ended=bool(data.get("ended", False)),
             downlink_counter=int(data.get("downlink_counter", 0)),
             created_at=int(data.get("created_at", 0)),
         )
@@ -215,9 +242,14 @@ def classify_plain(message: str) -> tuple[str, str]:
     return "public", message
 
 
-def create_group(name: str) -> Group:
-    return Group(tag=protocol.new_group_tag(), name=name, epoch=1,
-                 group_key=protocol.new_key())
+def create_group(
+    name: str, *, body_id: str = "", body_name: str = "", kind: str = "group"
+) -> Group:
+    group = Group(tag=protocol.new_group_tag(), name=name, epoch=1,
+                  group_key=protocol.new_key(), body_name=body_name or name,
+                  kind=kind)
+    group.body_id = body_id or group.tag_hex
+    return group
 
 
 def parse_channel_slots(raw: Any) -> list[int]:

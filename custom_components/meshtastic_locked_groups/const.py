@@ -11,6 +11,8 @@ CONF_EMERGENCY_CHANNEL = "emergency_channel"
 CONF_AUTHORIZED_EMERGENCY_NODES = "authorized_emergency_nodes"
 CONF_HISTORY_SIZE = "history_size"
 CONF_FALLBACK_CHANNELS = "fallback_channels"
+CONF_NOTIFY_SERVICE = "notify_service"
+CONF_PUBLIC_BASE_URL = "public_base_url"
 
 DEFAULT_TRANSPORT_CHANNEL = 1
 DEFAULT_PUBLIC_CHANNEL = 0

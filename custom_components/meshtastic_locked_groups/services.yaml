@@ -25,6 +25,23 @@ add_member:
       required: false
       selector:
         text: {}
+    role:
+      required: false
+      default: worker
+      selector:
+        select:
+          options:
+            - head
+            - deputy
+            - worker
+    email:
+      required: false
+      selector:
+        text: {}
+    username:
+      required: false
+      selector:
+        text: {}
 
 revoke_member:
   fields:

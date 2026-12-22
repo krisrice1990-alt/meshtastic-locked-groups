@@ -79,3 +79,33 @@ proposed upstream.
   public/emergency slot (shared by default) plus transport slot. Multi-gateway (same groups heard/sent through
   several gateways, per-gateway channel maps) is a later step; packet
   dedupe by (sender, packet id) is already in.
+
+## Roles and access (v0.3.0, built, not live-proven)
+
+- Model: a body (club/department) holds rooms; every room is its own
+  locked Group with its own key/tag sharing one `body_id`. Head
+  authority is scoped to the body, deputy is a reduced head, worker
+  is chats only, HA admin is over everything. Role checks run
+  server-side in one dispatcher shared by the setup page HTTP action
+  endpoint and the websocket `action` command.
+- Setup page: integration-served, self-contained HTML, HA login
+  token same-origin, no secrets in the page. Public endpoints
+  (apply/recover/reset) are rate-limited, bot-checked offline
+  (honeypot + HMAC time-trap), and answer generically.
+- Applications pending = walled off. Approval creates group + head
+  member + HA login linkage; head sets password via one-time token.
+- Recovery tokens hashed, single-use, one-hour. Username recovery
+  emailed to contact on file only. MFA reset = head confirm +
+  admin approve, then HA MFA disable; never by email.
+- Private chat = locked group of two (`kind="private"`), exact
+  username/email lookup from the account registry, accept/block,
+  anti-spam limits, sealed history apart, end = revoke + rotate.
+- Audit log persisted with access state, bounded 5000, no message
+  content/secrets; admin all, head/deputy own body.
+- Diagnostics: counts, epochs, pending queues, failed/replay/
+  unknown/stale envelope counters. No message content. Node/radio
+  health belongs to the upstream Meshtastic integration, not here.
+- Limits: HA username/password creation and reset use the built-in
+  auth provider's internal API when present, with the exact limit
+  reported otherwise. Email needs a configured notify service.
+  Nothing here is live-proven on HA or radios yet.

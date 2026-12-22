@@ -26,6 +26,8 @@ from .const import (
     CONF_FALLBACK_CHANNELS,
     CONF_GATEWAY_NODE_ID,
     CONF_HISTORY_SIZE,
+    CONF_NOTIFY_SERVICE,
+    CONF_PUBLIC_BASE_URL,
     CONF_PUBLIC_CHANNEL,
     CONF_TRANSPORT_CHANNEL,
     DEFAULT_EMERGENCY_CHANNEL,
@@ -81,8 +83,18 @@ def _schema(defaults: dict[str, Any]) -> vol.Schema:
                 )
             },
         ): selector.TextSelector(),
+        vol.Optional(
+            CONF_NOTIFY_SERVICE,
+            description={"suggested_value": defaults.get(CONF_NOTIFY_SERVICE)},
+        ): selector.TextSelector(),
+        vol.Optional(
+            CONF_PUBLIC_BASE_URL,
+            description={"suggested_value": defaults.get(CONF_PUBLIC_BASE_URL)},
+        ): selector.TextSelector(),
         vol.Required(
             CONF_HISTORY_SIZE,
+    CONF_NOTIFY_SERVICE,
+    CONF_PUBLIC_BASE_URL,
             default=defaults.get(CONF_HISTORY_SIZE, DEFAULT_HISTORY_SIZE),
         ): selector.NumberSelector(
             selector.NumberSelectorConfig(min=10, max=10000, step=10, mode="box")
@@ -126,6 +138,9 @@ def _validate(user_input: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str
         CONF_AUTHORIZED_EMERGENCY_NODES: nodes,
         CONF_HISTORY_SIZE: int(user_input[CONF_HISTORY_SIZE]),
     }
+    for key in (CONF_NOTIFY_SERVICE, CONF_PUBLIC_BASE_URL):
+        if user_input.get(key):
+            data[key] = str(user_input[key]).strip()
     if user_input.get(CONF_GATEWAY_NODE_ID) is not None:
         data[CONF_GATEWAY_NODE_ID] = int(user_input[CONF_GATEWAY_NODE_ID])
     return data, errors

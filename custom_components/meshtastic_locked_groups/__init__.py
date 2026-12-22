@@ -29,6 +29,7 @@ from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.storage import Store
 
+from . import access as access_mod
 from . import protocol
 from .const import (
     CONF_AUTHORIZED_EMERGENCY_NODES,
@@ -36,6 +37,8 @@ from .const import (
     CONF_FALLBACK_CHANNELS,
     CONF_GATEWAY_NODE_ID,
     CONF_HISTORY_SIZE,
+    CONF_NOTIFY_SERVICE,
+    CONF_PUBLIC_BASE_URL,
     CONF_PUBLIC_CHANNEL,
     CONF_TRANSPORT_CHANNEL,
     DEFAULT_EMERGENCY_CHANNEL,
@@ -91,6 +94,13 @@ class LockedGroupsManager:
         self._state_store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.state")
         self._history_stores: dict[str, Store] = {}
         self._history: dict[str, list[dict[str, Any]]] = {}
+        self.notify_service = str(config.get(CONF_NOTIFY_SERVICE) or "")
+        self.public_base_url = str(config.get(CONF_PUBLIC_BASE_URL) or "").rstrip("/")
+        self.access = access_mod.AccessState()
+        self.limiter = access_mod.RateLimiter()
+        self.counters = {"failed_envelopes": 0, "replay_drops": 0,
+                         "unknown_group": 0, "stale_epoch": 0,
+                         "fallback_rebroadcasts": 0, "locked_accepted": 0}
         self._seen_packet_ids: set[tuple[int, int]] = set()
         self._fallback_rebroadcast_at: dict[Any, float] = {}
 
@@ -101,15 +111,19 @@ class LockedGroupsManager:
         for group_data in state.get("groups", []):
             group = Group.from_dict(group_data)
             self.groups[group.tag] = group
+        self.access = access_mod.AccessState.from_dict(state.get("access", {}))
+        self.counters.update(state.get("counters", {}))
         for group in self.groups.values():
             await self._async_load_history(group.tag_hex)
         await self._async_load_history("public")
         await self._async_load_history("emergency")
 
     async def async_save_state(self) -> None:
-        await self._state_store.async_save(
-            {"groups": [g.to_dict() for g in self.groups.values()]}
-        )
+        await self._state_store.async_save({
+            "groups": [g.to_dict() for g in self.groups.values()],
+            "access": self.access.to_dict(),
+            "counters": self.counters,
+        })
 
     def _history_store(self, key: str) -> Store:
         if key not in self._history_stores:
@@ -160,6 +174,515 @@ class LockedGroupsManager:
             g for g in self.groups.values()
             if self.member_for_user(g, user_id) is not None
         ]
+
+    # -- roles / audit ------------------------------------------------------
+
+    def audit(self, actor: str, action: str, *, target: str = "",
+              body_id: str = "", source: str = "", detail: str = "") -> None:
+        self.access.audit.record(actor=actor or "system", action=action,
+                                 target=target, body_id=body_id,
+                                 source=source, detail=detail)
+
+    def role_in_body(self, body_id: str, user_id: str | None) -> str | None:
+        """Highest role this login holds in the body, or None."""
+        if not user_id:
+            return None
+        best = None
+        for group in self.groups.values():
+            if (group.body_id or group.tag_hex) != body_id or group.ended:
+                continue
+            member = self.member_for_user(group, user_id)
+            if member is None:
+                continue
+            if member.role == "head":
+                return "head"
+            if member.role == "deputy":
+                best = "deputy"
+            elif best is None:
+                best = "worker"
+        return best
+
+    def can(self, user_id: str | None, is_admin: bool, action: str,
+            group: Group) -> bool:
+        if is_admin:
+            return True
+        role = self.role_in_body(group.body_id or group.tag_hex, user_id)
+        return access_mod.role_can(role, action)
+
+    def _require(self, user_id: str | None, is_admin: bool, action: str,
+                 group: Group) -> None:
+        if not self.can(user_id, is_admin, action, group):
+            raise Unauthorized
+
+    async def async_add_member(self, group: Group, name: str, *,
+                               node_id: int | None = None,
+                               user_id: str | None = None,
+                               role: str = "worker",
+                               email: str = "", username: str = ""):
+        if any(not m.revoked for m in group.members.values()):
+            await self.async_rotate_group(group)  # new key sees no past
+        member = group.add_member(name, node_id, user_id, role=role)
+        if user_id and (email or username):
+            self.access.upsert_account(user_id, username=username,
+                                       email=email, display_name=name)
+        await self.async_save_state()
+        return member
+
+    async def async_create_room(self, actor: str, is_admin: bool,
+                                base: Group, name: str) -> Group:
+        self._require(actor, is_admin, "create_room", base)
+        room = create_group(name, body_id=base.body_id or base.tag_hex,
+                            body_name=base.body_name or base.name)
+        while room.tag in self.groups:
+            room = create_group(name, body_id=base.body_id or base.tag_hex,
+                                body_name=base.body_name or base.name)
+        self.groups[room.tag] = room
+        # The head who creates a room is head of it too.
+        creator = self.member_for_user(base, actor)
+        if creator is not None:
+            room.add_member(creator.name, creator.node_id, actor, role="head")
+        await self.async_save_state()
+        self.audit(actor, "create_room", target=room.tag_hex,
+                   body_id=room.body_id)
+        await self.async_save_state()
+        return room
+
+    async def async_remove_member(self, actor: str, is_admin: bool,
+                                  group: Group, member_id: int) -> dict:
+        self._require(actor, is_admin, "remove_member", group)
+        member = group.members.get(member_id)
+        if member is None:
+            raise HomeAssistantError("unknown member_id")
+        if member.role == "head" and not is_admin:
+            heads = [m for m in group.members.values()
+                     if m.role == "head" and not m.revoked]
+            if len(heads) <= 1:
+                raise HomeAssistantError("cannot remove the last head")
+        member.revoked = True
+        await self.async_save_state()
+        sent = await self.async_rotate_group(group)
+        self.audit(actor, "remove_member", target=str(member_id),
+                   body_id=group.body_id or group.tag_hex)
+        await self.async_save_state()
+        return {"revoked": member_id, "epoch": group.epoch,
+                "key_updates_sent": sent}
+
+    async def async_set_role(self, actor: str, is_admin: bool, group: Group,
+                             member_id: int, role: str) -> dict:
+        self._require(actor, is_admin, "set_role", group)
+        if role not in access_mod.ROLES:
+            raise HomeAssistantError("unknown role")
+        member = group.members.get(member_id)
+        if member is None or member.revoked:
+            raise HomeAssistantError("unknown member_id")
+        if member.role == "head" and role != "head" and not is_admin:
+            heads = [m for m in group.members.values()
+                     if m.role == "head" and not m.revoked]
+            if len(heads) <= 1:
+                raise HomeAssistantError("cannot demote the last head")
+        member.role = role
+        self.audit(actor, "set_role", target=str(member_id),
+                   body_id=group.body_id or group.tag_hex, detail=role)
+        await self.async_save_state()
+        return {"member_id": member_id, "role": role}
+
+    # -- email / HA account machinery ----------------------------------------
+    # Home Assistant has no public API for creating a username/password
+    # login or resetting one; that lives in its built-in auth provider.
+    # The helpers below use it when present and report the exact limit
+    # when not, instead of faking success.
+
+    async def async_send_email(self, to: str, subject: str, body: str) -> bool:
+        if not self.notify_service or not to:
+            _LOGGER.warning("Locked Groups email not sent: no notify "
+                            "service configured")
+            return False
+        domain, _, service = self.notify_service.partition(".")
+        if not service:
+            return False
+        try:
+            await self.hass.services.async_call(
+                domain, service,
+                {"title": subject, "message": body, "target": to},
+                blocking=True)
+            return True
+        except Exception:  # notify platform differences must not leak
+            _LOGGER.warning("Locked Groups email send failed")
+            return False
+
+    def _ha_auth_provider(self):
+        for provider in getattr(self.hass.auth, "auth_providers", []):
+            if getattr(provider, "type", "") == "homeassistant":
+                return provider
+        return None
+
+    async def async_ha_create_login(self, username: str, display_name: str):
+        """Return (user_id, temporary_password, limit_note)."""
+        import secrets as _secrets
+
+        provider = self._ha_auth_provider()
+        data = getattr(provider, "data", None)
+        if provider is None or data is None or not hasattr(data, "add_auth"):
+            return None, None, ("Home Assistant auth provider API not "
+                                "available; admin must create the login "
+                                "in Settings > People, then link it.")
+        temp_password = _secrets.token_urlsafe(18)
+        try:
+            data.add_auth(username, temp_password)
+            await data.async_save()
+            credentials = await provider.async_get_or_create_credentials(
+                {"username": username})
+            user = await self.hass.auth.async_create_user(display_name)
+            await self.hass.auth.async_link_user(user, credentials)
+            return user.id, temp_password, ""
+        except Exception as err:
+            return None, None, f"login creation failed: {type(err).__name__}"
+
+    async def async_ha_set_password(self, user_id: str,
+                                    new_password: str) -> tuple[bool, str]:
+        provider = self._ha_auth_provider()
+        data = getattr(provider, "data", None)
+        account = self.access.accounts.get(user_id)
+        username = account.username if account else ""
+        if not username:
+            # Fall back to the credential username HA holds.
+            user = await self.hass.auth.async_get_user(user_id)
+            for cred in getattr(user, "credentials", []) if user else []:
+                if cred.auth_provider_type == "homeassistant":
+                    username = str(cred.data.get("username", ""))
+        if provider is None or data is None or not username \
+                or not hasattr(data, "change_password"):
+            return False, ("Home Assistant password API not available for "
+                           "this account; an admin must reset it in "
+                           "Settings > People.")
+        try:
+            data.change_password(username, new_password)
+            await data.async_save()
+            return True, ""
+        except Exception as err:
+            return False, f"password change failed: {type(err).__name__}"
+
+    async def async_ha_disable_mfa(self, user_id: str) -> tuple[bool, str]:
+        user = await self.hass.auth.async_get_user(user_id)
+        if user is None:
+            return False, "unknown user"
+        modules = list(getattr(user, "mfa_modules", {}) or {})
+        try:
+            for module_id in modules:
+                await self.hass.auth.async_disable_user_mfa(user, module_id)
+            return True, "" if modules else "no MFA modules were enabled"
+        except Exception as err:
+            return False, f"MFA disable failed: {type(err).__name__}"
+
+    # -- self-service applications -------------------------------------------
+
+    async def async_submit_application(self, fields: dict, source: str) -> str:
+        org = str(fields.get("org_name", "")).strip()
+        head_name = str(fields.get("head_name", "")).strip()
+        email = str(fields.get("head_email", "")).strip()
+        username = str(fields.get("desired_username", "")).strip()
+        if not org or not head_name or not access_mod.valid_email(email) \
+                or not access_mod.valid_username(username):
+            # Same generic answer either way; nothing is confirmed.
+            return access_mod.GENERIC_APPLICATION
+        app = self.access.add_application(
+            org_name=org, head_name=head_name, head_email=email,
+            desired_username=username, proof=str(fields.get("proof", "")),
+            room_name=str(fields.get("room_name", "")))
+        self.audit("applicant", "application_submitted", target=app.id,
+                   source=source)
+        await self.async_save_state()
+        return access_mod.GENERIC_APPLICATION
+
+    async def async_decide_application(self, actor: str, is_admin: bool,
+                                       app_id: str, approve: bool,
+                                       source: str = "") -> dict:
+        if not is_admin:
+            raise Unauthorized
+        self.access.expire_applications()
+        app = self.access.applications.get(app_id)
+        if app is None or app.status != "pending":
+            raise HomeAssistantError("application not pending")
+        app.decided_by, app.decided_at = actor, int(time.time())
+        if not approve:
+            app.status = "rejected"
+            self.audit(actor, "application_rejected", target=app.id,
+                       source=source)
+            await self.async_save_state()
+            return {"status": "rejected"}
+        room_name = app.room_name or app.org_name
+        group = await self.async_create_group(room_name)
+        group.body_name = app.org_name
+        user_id, temp_password, limit = await self.async_ha_create_login(
+            app.desired_username, app.head_name)
+        member = group.add_member(app.head_name, user_id=user_id, role="head")
+        app.status, app.group_tag = "approved", group.tag_hex
+        result: dict[str, Any] = {
+            "status": "approved", "group_tag": group.tag_hex,
+            "body_id": group.body_id, "head_member_id": member.member_id,
+            "head_user_id": user_id,
+            # Shown once to the approving admin, for the head only.
+            "provisioning_bundle": group.provisioning_bundle(member),
+        }
+        if user_id:
+            self.access.upsert_account(user_id, username=app.desired_username,
+                                       email=app.head_email,
+                                       display_name=app.head_name)
+            token = self.access.issue_reset_token(user_id)
+            link = (f"{self.public_base_url}/api/{DOMAIN}/setup"
+                    if self.public_base_url else "the setup page")
+            emailed = await self.async_send_email(
+                app.head_email, "Your Locked Groups login",
+                f"Your group was approved. Username: "
+                f"{app.desired_username}. Set your password with this "
+                f"one-time token at {link} within one hour: {token}")
+            result["set_password_email_sent"] = emailed
+            if not emailed:
+                # No email path: hand the temporary password to the
+                # approving admin once, for the head only.
+                result["temporary_password"] = temp_password
+        if limit:
+            result["limit"] = limit
+        self.audit(actor, "application_approved", target=app.id,
+                   body_id=group.body_id, source=source)
+        await self.async_save_state()
+        return result
+
+    # -- account recovery ------------------------------------------------------
+
+    async def async_request_password_reset(self, identifier: str,
+                                           source: str) -> str:
+        account = self.access.find_account(identifier)
+        if account and account.email:
+            token = self.access.issue_reset_token(account.user_id)
+            link = (f"{self.public_base_url}/api/{DOMAIN}/setup"
+                    if self.public_base_url else "the setup page")
+            await self.async_send_email(
+                account.email, "Locked Groups password reset",
+                f"Use this one-time token at {link} within one hour to "
+                f"set a new password: {token}. If you did not ask, "
+                f"ignore this email.")
+            self.audit(account.user_id, "password_reset_requested",
+                       source=source)
+            await self.async_save_state()
+        return access_mod.GENERIC_RECOVERY
+
+    async def async_reset_password(self, token: str, new_password: str,
+                                   source: str) -> dict:
+        if len(new_password or "") < 10:
+            raise HomeAssistantError("password must be at least 10 characters")
+        user_id = self.access.consume_reset_token(token)
+        if user_id is None:
+            self.audit("unknown", "password_reset_failed", source=source)
+            await self.async_save_state()
+            raise HomeAssistantError("reset token invalid or expired")
+        ok, limit = await self.async_ha_set_password(user_id, new_password)
+        self.audit(user_id, "password_reset_done" if ok
+                   else "password_reset_blocked", source=source,
+                   detail="" if ok else "ha_api_limit")
+        await self.async_save_state()
+        return {"reset": ok, "limit": limit}
+
+    async def async_request_username(self, identifier: str,
+                                     source: str) -> str:
+        account = self.access.find_account(identifier)
+        if account and account.email and account.username:
+            await self.async_send_email(
+                account.email, "Your Locked Groups username",
+                f"Your username is: {account.username}")
+            self.audit(account.user_id, "username_recovery_sent",
+                       source=source)
+            await self.async_save_state()
+        return access_mod.GENERIC_RECOVERY
+
+    async def async_mfa_reset(self, actor: str, is_admin: bool, *,
+                              user_id: str, stage: str,
+                              request_id: str = "",
+                              source: str = "") -> dict:
+        """stage: request | head_confirm | admin_approve."""
+        if stage == "request":
+            if actor != user_id and not is_admin:
+                raise Unauthorized
+            req = access_mod.MfaResetRequest(
+                id=__import__("uuid").uuid4().hex, user_id=user_id)
+            # Body = first body where the user is a member, for the head.
+            for group in self.groups_for_user(user_id):
+                req.body_id = group.body_id or group.tag_hex
+                break
+            self.access.mfa_requests[req.id] = req
+            self.audit(actor, "mfa_reset_requested", target=user_id,
+                       body_id=req.body_id, source=source)
+            await self.async_save_state()
+            return {"request_id": req.id, "status": req.status}
+        req = self.access.mfa_requests.get(request_id)
+        if req is None or req.status != "pending":
+            raise HomeAssistantError("MFA request not pending")
+        if stage == "head_confirm":
+            role = self.role_in_body(req.body_id, actor)
+            if not is_admin and role != "head":
+                raise Unauthorized
+            req.head_confirmed_by = actor
+            self.audit(actor, "mfa_reset_head_confirmed", target=req.user_id,
+                       body_id=req.body_id, source=source)
+        elif stage == "admin_approve":
+            if not is_admin:
+                raise Unauthorized
+            req.admin_approved_by = actor
+            self.audit(actor, "mfa_reset_admin_approved", target=req.user_id,
+                       body_id=req.body_id, source=source)
+        else:
+            raise HomeAssistantError("unknown stage")
+        result: dict[str, Any] = {"request_id": req.id, "status": req.status,
+                                  "ready": req.ready}
+        if req.ready:
+            ok, limit = await self.async_ha_disable_mfa(req.user_id)
+            req.status = "done" if ok else "pending"
+            result.update({"status": req.status, "mfa_disabled": ok,
+                           "limit": limit})
+            self.audit(actor, "mfa_reset_done" if ok else "mfa_reset_blocked",
+                       target=req.user_id, body_id=req.body_id, source=source)
+        await self.async_save_state()
+        return result
+
+    # -- public private chat ---------------------------------------------------
+
+    async def async_private_request(self, actor: str, lookup: str,
+                                    source: str = "") -> dict:
+        account = self.access.find_account(lookup)
+        # Generic either way: never confirm the account exists.
+        generic = {"status": "request_sent_if_account_exists"}
+        if account is None:
+            return generic
+        if not self.limiter.allow(f"privreq:{actor}", 10, 3600):
+            raise HomeAssistantError("too many private chat requests")
+        req = self.access.add_private_request(actor, account.user_id)
+        if req is not None:
+            self.audit(actor, "private_chat_requested",
+                       target=account.user_id, source=source)
+            await self.async_save_state()
+        return generic
+
+    async def async_private_respond(self, actor: str, request_id: str,
+                                    accept: bool, source: str = "") -> dict:
+        self.access.expire_private_requests()
+        req = self.access.private_requests.get(request_id)
+        if req is None or req.to_user_id != actor or req.status != "pending":
+            raise HomeAssistantError("request not pending for you")
+        if not accept:
+            req.status = "declined"
+            self.audit(actor, "private_chat_declined",
+                       target=req.from_user_id, source=source)
+            await self.async_save_state()
+            return {"status": "declined"}
+        req.status = "accepted"
+        group = create_group("Private chat", kind="private")
+        while group.tag in self.groups:
+            group = create_group("Private chat", kind="private")
+        self.groups[group.tag] = group
+        names = {}
+        for uid in (req.from_user_id, req.to_user_id):
+            account = self.access.accounts.get(uid)
+            names[uid] = (account.display_name or account.username
+                          if account else "Member")
+        mine = group.add_member(names[req.to_user_id], user_id=req.to_user_id)
+        group.add_member(names[req.from_user_id], user_id=req.from_user_id)
+        req.group_tag = group.tag_hex
+        self.audit(actor, "private_chat_accepted", target=req.from_user_id,
+                   body_id=group.body_id, source=source)
+        await self.async_save_state()
+        return {"status": "accepted", "group_tag": group.tag_hex,
+                "provisioning_bundle": group.provisioning_bundle(mine)}
+
+    async def async_private_claim_bundle(self, actor: str,
+                                         group_tag: str) -> dict:
+        group = self.group_by_tag_hex(group_tag)
+        member = self.member_for_user(group, actor)
+        if member is None:
+            raise Unauthorized
+        self.audit(actor, "provisioning_claimed", target=group_tag,
+                   body_id=group.body_id or group.tag_hex)
+        await self.async_save_state()
+        return group.provisioning_bundle(member)
+
+    async def async_block_user(self, actor: str, lookup: str,
+                               source: str = "") -> dict:
+        account = self.access.find_account(lookup)
+        if account is not None and account.user_id != actor:
+            self.access.block(actor, account.user_id)
+            self.audit(actor, "user_blocked", target=account.user_id,
+                       source=source)
+            await self.async_save_state()
+        return {"status": "blocked_if_account_exists"}
+
+    async def async_end_private(self, actor: str, is_admin: bool,
+                                group_tag: str) -> dict:
+        group = self.group_by_tag_hex(group_tag)
+        if group.kind != "private":
+            raise HomeAssistantError("not a private chat")
+        if not is_admin and self.member_for_user(group, actor) is None:
+            raise Unauthorized
+        for member in group.members.values():
+            member.revoked = True
+        group.ended = True
+        await self.async_save_state()
+        await self.async_rotate_group(group)
+        self.audit(actor, "private_chat_ended", target=group_tag,
+                   body_id=group.body_id or group.tag_hex)
+        await self.async_save_state()
+        return {"ended": True}
+
+    # -- views for page / app ---------------------------------------------------
+
+    def me_payload(self, user_id: str | None, is_admin: bool) -> dict:
+        groups = []
+        visible = self.groups.values() if is_admin else \
+            self.groups_for_user(user_id)
+        for group in visible:
+            member = self.member_for_user(group, user_id)
+            groups.append({
+                "group_tag": group.tag_hex, "name": group.name,
+                "body_id": group.body_id or group.tag_hex,
+                "body_name": group.body_name or group.name,
+                "kind": group.kind, "epoch": group.epoch,
+                "ended": group.ended,
+                "my_role": "admin" if is_admin else
+                           (member.role if member else None),
+                "member_id": member.member_id if member else None,
+                "members": group.public_dict()["members"]
+                           if (is_admin or (member and member.role
+                                            in ("head", "deputy"))) else [],
+            })
+        account = self.access.accounts.get(user_id or "")
+        return {"is_admin": is_admin, "groups": groups,
+                "account": account.to_dict() if account else None}
+
+    def diagnostics(self) -> dict:
+        """Counts and health only.  No message content, no group names
+        beyond what an admin already sees in listings."""
+        bodies = {(g.body_id or g.tag_hex) for g in self.groups.values()
+                  if g.kind == "group"}
+        return {
+            "groups": sum(1 for g in self.groups.values()
+                          if g.kind == "group" and not g.ended),
+            "bodies": len(bodies),
+            "private_chats": sum(1 for g in self.groups.values()
+                                 if g.kind == "private" and not g.ended),
+            "members": sum(1 for g in self.groups.values()
+                           for m in g.members.values() if not m.revoked),
+            "heads": sum(1 for g in self.groups.values()
+                         for m in g.members.values()
+                         if m.role == "head" and not m.revoked),
+            "epochs": {g.tag_hex: g.epoch for g in self.groups.values()},
+            "pending_applications": sum(
+                1 for a in self.access.applications.values()
+                if a.status == "pending"),
+            "pending_private_requests": sum(
+                1 for r in self.access.private_requests.values()
+                if r.status == "pending"),
+            "counters": dict(self.counters),
+            "audit_entries": len(self.access.audit.entries),
+        }
+
 
     # -- sending -----------------------------------------------------------
 
@@ -353,6 +876,7 @@ class LockedGroupsManager:
         channel = (
             self.emergency_channel if kind == "emergency" else self.public_channel
         )
+        self.counters["fallback_rebroadcasts"] += 1
         await self._async_send_mesh_text(wire, channel)
 
     async def _async_handle_transport(
@@ -369,6 +893,7 @@ class LockedGroupsManager:
             return  # downlinks and key updates are ours going out; never relay
         group = self.groups.get(envelope.group_tag)
         if group is None:
+            self.counters["unknown_group"] += 1
             _LOGGER.debug("Locked message for unknown group tag; dropped")
             return
         member = group.members.get(envelope.member_id)
@@ -379,6 +904,7 @@ class LockedGroupsManager:
             )
             return
         if envelope.epoch != group.epoch:
+            self.counters["stale_epoch"] += 1
             _LOGGER.warning(
                 "Locked message at stale epoch %s (group at %s); dropped",
                 envelope.epoch, group.epoch,
@@ -389,14 +915,17 @@ class LockedGroupsManager:
                 envelope, group_key=group.group_key, member_secret=member.secret
             )
         except protocol.ProtocolError:
+            self.counters["failed_envelopes"] += 1
             _LOGGER.warning(
                 "Locked message failed authentication for member %s; dropped",
                 envelope.member_id,
             )
             return
         if not member.check_and_record_counter(envelope.counter):
+            self.counters["replay_drops"] += 1
             _LOGGER.debug("Replayed locked message counter; dropped")
             return
+        self.counters["locked_accepted"] += 1
         await self.async_save_state()
         await self._async_store_group_record(
             group, sender_member_id=member.member_id, text=text,
@@ -439,13 +968,15 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
     async def add_member_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
         group = manager.group_by_tag_hex(call.data["group_tag"])
-        if any(not m.revoked for m in group.members.values()):
-            # Rotate before adding so the new member's key cannot open
-            # anything from before they joined.
-            await manager.async_rotate_group(group)
-        member = group.add_member(
-            call.data["name"], call.data.get("node_id"), call.data.get("user_id")
-        )
+        member = await manager.async_add_member(
+            group, call.data["name"], node_id=call.data.get("node_id"),
+            user_id=call.data.get("user_id"),
+            role=call.data.get("role", "worker"),
+            email=call.data.get("email", ""),
+            username=call.data.get("username", ""))
+        manager.audit(call.context.user_id or "system", "add_member",
+                      target=str(member.member_id),
+                      body_id=group.body_id or group.tag_hex)
         await manager.async_save_state()
         # The bundle contains secrets.  It is returned once, to the admin
         # who asked, for handing to that member in person / by QR.
@@ -496,6 +1027,10 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
              vol.Required("name"): cv.string,
              vol.Optional("node_id"): vol.Coerce(int),
              vol.Optional("user_id"): cv.string,
+             vol.Optional("role", default="worker"):
+                 vol.In(["head", "deputy", "worker"]),
+             vol.Optional("email"): cv.string,
+             vol.Optional("username"): cv.string,
          }), SupportsResponse.ONLY),
         ("revoke_member", revoke_member_service,
          vol.Schema({
@@ -539,6 +1074,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from .websocket_api import async_register_websocket_api
 
     async_register_websocket_api(hass, manager)
+    from .http_views import async_register_http_views
+
+    async_register_http_views(hass, manager)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     return True
 

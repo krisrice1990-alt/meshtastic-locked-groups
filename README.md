@@ -55,6 +55,53 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   and websocket commands. The `meshtastic_locked_groups_message` event
   carries ids only, never message text.
 
+## Roles, setup page, applications, recovery, private chat (v0.3.0)
+
+- **Roles:** Home Assistant admins are over everything. Each body
+  (club/department) has heads who run only their own body: create
+  rooms, add/remove members, rotate locks, rename, hand out a
+  member's provisioning bundle (shown once to the requesting head),
+  confirm MFA resets. Deputies help run the body but cannot appoint
+  roles, create/delete rooms, or confirm MFA resets. Workers only
+  chat. Every action is re-checked server-side; the page/app hold
+  no authority.
+- **Setup page:** served by the integration at
+  `/api/meshtastic_locked_groups/setup`, self-contained (no external
+  assets). Login is the Home Assistant login. Admins see all
+  groups, pending applications, audit, and diagnostics (counts and
+  health, never message content). Heads see only their body.
+  Workers see their own account/chats and no setup controls.
+  Expose only the setup/action/form paths through the tunnel;
+  Home Assistant's own screens stay unreachable from outside.
+- **Self-service application:** a body applies on the page (org,
+  head, contact email, desired username, proof field for an
+  official email or letter code). Rate-limited with an offline bot
+  check (honeypot + signed time-trap; no external captcha).
+  Pending applications are walled off: no group, no members, no
+  access. A main admin approves or rejects the whole setup; on
+  approval the group, head member, and head login linkage are
+  created and the head sets their password from a one-time emailed
+  token. Answers never confirm whether an account exists.
+- **Recovery:** forgot password emails a single-use, one-hour,
+  hashed-at-rest reset token; forgot username is emailed only to
+  the contact on file, never shown on the page. Both answer
+  generically and are rate-limited. MFA never resets by email: it
+  needs head confirmation plus admin approval, all logged. Email
+  goes through a configured Home Assistant notify service
+  (`notify_service` option, e.g. `notify.smtp`); no credentials
+  are hardcoded. Without one, reset email cannot be sent and an
+  approved head's temporary password is shown once to the
+  approving admin instead.
+- **Public private chat:** two logged-in public users, found by
+  exact username/email (no directory, no existence confirmation),
+  request/accept/decline/block, request limits and expiry. It is
+  a locked group of two on the same MLG1 model and transport
+  channel, history sealed apart. Either side can block or end it.
+- **Audit:** logins-relevant and administrative actions recorded
+  (account, action, time, source where available), never message
+  content or secrets, bounded to the newest 5000 entries. Admins
+  see all; heads/deputies see only their body.
+
 ## Services (admin or automation only)
 
 - `create_group` — make a locked group, returns its group tag.
@@ -102,13 +149,23 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   be forged that way: each member's uplink key is their own. Treat
   downlink sender names as Home Assistant's statement under normal
   operation, not proof against a malicious member.
+- Home Assistant has no public API for creating a username/password
+  login or resetting a password; this integration uses the built-in
+  auth provider when present and reports the exact limit when it is
+  not, instead of faking success. If that API is unavailable, an
+  admin creates/resets the login in Settings > People and links it.
+- A Home Assistant login can also open Home Assistant's own web
+  page. Heads/workers are non-admins and this integration creates
+  no entities, but the clean setup is a dedicated node-network box
+  with nothing personal on it, and only the setup paths exposed
+  through the tunnel.
 - Not government-certified. This is strong everyday locking
   (ChaCha20-Poly1305, per-member credentials, replay rejection), not a
   certified system.
 
 ## Status
 
-v0.2.0. Offline protocol tests pass. Not yet proven on a live Home
+v0.3.0. Offline tests pass (protocol + access control). Not yet proven on a live Home
 Assistant or live radios. The app side (locking on the phone,
 provisioning import, group chat blocks) is a separate build that must
 implement docs/PROTOCOL.md exactly.
