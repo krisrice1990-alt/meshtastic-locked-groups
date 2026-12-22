@@ -12,6 +12,8 @@ CONF_EMERGENCY_CHANNEL = "emergency_channel"
 CONF_AUTHORIZED_EMERGENCY_NODES = "authorized_emergency_nodes"
 CONF_HISTORY_SIZE = "history_size"
 CONF_FALLBACK_CHANNELS = "fallback_channels"
+CONF_PLAIN_CHANNEL_RELAY = "plain_channel_relay"
+DEFAULT_PLAIN_CHANNEL_RELAY = True
 DEFAULT_TRANSPORT_CHANNEL = 1
 # Locked groups may be assigned to any of these private transport
 # slots (several groups share one slot; another set uses another).
@@ -21,10 +23,11 @@ DEFAULT_TRANSPORT_CHANNELS = [1]
 DEFAULT_PUBLIC_CHANNEL = 0
 DEFAULT_EMERGENCY_CHANNEL = 0  # shares the public slot by default
 DEFAULT_HISTORY_SIZE = 500
-# Every spare gateway slot is a public fallback, set to a common public
-# channel name on the default key, so a member of the public with a
-# stock device/app on the wrong channel by mistake is still picked up
-# into public chat.  Slot 0 is the standard public channel itself.
+# Spare gateway slots.  Plain (non-locked) text heard on any slot is
+# filed to that channel and relayed back on the SAME slot (slot 7 =
+# the eighth channel), so regular Meshtastic app users and our app
+# see it in that channel chat.  Public slot plain is filed public/
+# emergency and not relayed back (mesh already broadcast it).
 DEFAULT_FALLBACK_CHANNELS = [2, 3, 4, 5, 6, 7]
 
 # Upstream meshtastic/home-assistant hooks this integration sits on.

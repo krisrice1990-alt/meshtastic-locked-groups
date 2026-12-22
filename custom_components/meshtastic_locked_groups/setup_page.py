@@ -64,6 +64,7 @@ async function loadMe(scroll=true){
   const me=await post('/action',{action:'me'},true);
   show('meOut',me);
   if(me.error)return;
+  window._plainRelay=me.plain_channel_relay;
   document.getElementById('workBox').hidden=false;
   let h='';
   if(me.is_admin&&(me.pending_bodies||[]).length){
@@ -106,6 +107,7 @@ async function loadMe(scroll=true){
     h+='<button onclick="createGroup()">Create group / body</button>';
     h+='<button onclick="setupCheck()">Setup check / diagnostics</button>';
     h+='<button onclick="setTransportChannels()">Allowed transport channels (admin)</button>';
+    h+='<button onclick="togglePlainRelay()">Plain channel relay: '+(me.plain_channel_relay===false?'OFF':'ON')+' — tap to turn '+(me.plain_channel_relay===false?'on':'off')+' (admin)</button>';
     h+='<button onclick="act(\\'audit\\')">Audit log</button>';
   }
   if(me.is_admin||(me.groups||[]).some(g=>g.my_role==='head')){
@@ -141,6 +143,7 @@ function rejectBody(body){if(confirm('Reject and delete this pending body, its c
   act('reject_body',{body_id:body});}
 function suspendBody(body){if(confirm('Suspend this body? Relay and bundles stop until you reactivate it.'))
   act('suspend_body',{body_id:body});}
+function togglePlainRelay(){act('set_plain_channel_relay',{enabled:!(window._plainRelay!==false)});}
 function setTransportChannels(){const c=prompt('Allowed private transport channel slots, comma-separated, e.g. 1,2. Set each channel up on the gateway/member radios by hand.');if(c)
   act('set_transport_channels',{transport_channels:c});}
 function setBodyChannel(body){const c=prompt('Channel slot for this whole body (all its chats ride it). Members then need a fresh bundle and that channel in that slot on their node.');if(c)

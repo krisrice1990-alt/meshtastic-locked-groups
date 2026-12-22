@@ -44,12 +44,14 @@ from .const import (
     CONF_FALLBACK_CHANNELS,
     CONF_GATEWAY_NODE_ID,
     CONF_HISTORY_SIZE,
+    CONF_PLAIN_CHANNEL_RELAY,
     CONF_PUBLIC_CHANNEL,
     CONF_TRANSPORT_CHANNEL,
     CONF_TRANSPORT_CHANNELS,
     DEFAULT_EMERGENCY_CHANNEL,
     DEFAULT_FALLBACK_CHANNELS,
     DEFAULT_HISTORY_SIZE,
+    DEFAULT_PLAIN_CHANNEL_RELAY,
     DEFAULT_PUBLIC_CHANNEL,
     DEFAULT_TRANSPORT_CHANNEL,
     DEFAULT_TRANSPORT_CHANNELS,
@@ -64,12 +66,27 @@ from .models import (
     Group,
     classify_plain,
     create_group,
-    fallback_rebroadcast,
     parse_channel_slots,
+    plain_channel_wire,
     setup_checks,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+# Meshtastic broadcast destination forms. Upstream HA event:
+# channel broadcast -> to.node is None; direct message -> to.node
+# is the destination node number. Raw broadcast node number/id
+# forms are accepted too; anything else set is a DM (fail closed).
+_BROADCAST_TO = {4294967295, "^all", "!ffffffff", "4294967295"}
+
+
+def _is_broadcast_to(to_node: Any) -> bool:
+    if to_node is None:
+        return True
+    if isinstance(to_node, bool) or not isinstance(to_node, (int, str)):
+        return False
+    return to_node in _BROADCAST_TO
 
 
 class LockedGroupsManager:
@@ -112,6 +129,11 @@ class LockedGroupsManager:
             int(n) for n in config.get(CONF_AUTHORIZED_EMERGENCY_NODES, [])
         }
         self.history_size = int(config.get(CONF_HISTORY_SIZE, DEFAULT_HISTORY_SIZE))
+        # Plain channel relay (default ON): plain text from any
+        # Meshtastic app, heard on any gateway slot, is filed to
+        # that channel and relayed back on the SAME slot.
+        self.plain_channel_relay = bool(config.get(
+            CONF_PLAIN_CHANNEL_RELAY, DEFAULT_PLAIN_CHANNEL_RELAY))
         self.groups: dict[bytes, Group] = {}
         self._state_store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.state")
         self._history_stores: dict[str, Store] = {}
@@ -119,11 +141,14 @@ class LockedGroupsManager:
         self.access = access_mod.AccessState()
         self.counters = {"failed_envelopes": 0, "replay_drops": 0,
                          "unknown_group": 0, "stale_epoch": 0,
-                         "fallback_rebroadcasts": 0, "locked_accepted": 0,
+                         "plain_fallback_relays": 0, "locked_accepted": 0,
                          "relay_sent": 0, "part_sets_dropped": 0,
                          "part_sets_expired": 0,
                          "signed_emergency_verified": 0, "wrong_slot_arrivals": 0,
-                         "not_live_drops": 0}
+                         "not_live_drops": 0, "plain_relays": 0,
+                         "plain_dedupe_drops": 0,
+                         "plain_rate_drops": 0,
+                         "plain_own_drops": 0, "plain_dm_drops": 0}
         # HA signing key: private seed only in HA storage, never in
         # bundles/diagnostics/logs/setup page.  Public key goes in
         # bundles + me payload so apps verify every relay.
@@ -134,6 +159,9 @@ class LockedGroupsManager:
         self._seen_packet_ids: set[tuple[int, int]] = set()
         self._add_member_lock = asyncio.Lock()
         self._fallback_rebroadcast_at: dict[Any, float] = {}
+        self._plain_relay_at: dict[Any, float] = {}
+        self._plain_seen: dict[tuple, float] = {}
+        self._plain_relayed_wire: dict[tuple, float] = {}
 
     # -- persistence -----------------------------------------------------
 
@@ -144,6 +172,7 @@ class LockedGroupsManager:
             self.groups[group.tag] = group
         self.access = access_mod.AccessState.from_dict(state.get("access", {}))
         self.counters.update(state.get("counters", {}))
+        self.counters.pop("fallback_rebroadcasts", None)  # renamed plain_fallback_relays
         saved_key = state.get("signing_private_key")
         if saved_key:
             try:
@@ -162,6 +191,8 @@ class LockedGroupsManager:
             await self._async_load_history(group.tag_hex)
         await self._async_load_history("public")
         await self._async_load_history("emergency")
+        for slot in range(8):
+            await self._async_load_history(f"channel_{slot}")
 
     async def async_save_state(self) -> None:
         await self._state_store.async_save({
@@ -416,6 +447,25 @@ class LockedGroupsManager:
         return {"transport_channels": parsed,
                 "next": "set each new channel up by hand on the "
                         "gateway and member radios"}
+
+    async def async_set_plain_channel_relay(
+            self, actor: str, is_admin: bool, enabled: Any) -> dict:
+        """Admin toggle, signed-in setup page. Default ON."""
+        if not is_admin:
+            raise Unauthorized
+        self.plain_channel_relay = bool(enabled)
+        try:
+            self.hass.config_entries.async_update_entry(
+                self.entry,
+                options={**self.entry.options,
+                         CONF_PLAIN_CHANNEL_RELAY:
+                         self.plain_channel_relay})
+        except Exception:
+            pass
+        self.audit(actor, "set_plain_channel_relay",
+                   detail=f"enabled {self.plain_channel_relay}")
+        await self.async_save_state()
+        return {"plain_channel_relay": self.plain_channel_relay}
 
     async def async_set_body_channel(self, actor: str, is_admin: bool,
                                      body_id: str, slot: Any) -> dict:
@@ -878,6 +928,7 @@ class LockedGroupsManager:
                 "pending_bodies": self.pending_bodies()
                 if is_admin else [],
                 "transport_channels": list(self.transport_channels),
+                "plain_channel_relay": self.plain_channel_relay,
                 "default_channel_slot": self.transport_channel,
                 "server_public_key": base64.b64encode(
                     self.signing_public_key).decode("ascii"),
@@ -904,6 +955,15 @@ class LockedGroupsManager:
                 key.removeprefix("relay_slot_"): value
                 for key, value in sorted(self.counters.items())
                 if key.startswith("relay_slot_")},
+            "plain_channel_relay": self.plain_channel_relay,
+            "plain_per_channel_slot": {
+                key.removeprefix("plain_slot_"): value
+                for key, value in sorted(self.counters.items())
+                if key.startswith("plain_slot_")},
+            "plain_relay_per_channel_slot": {
+                key.removeprefix("plain_relay_slot_"): value
+                for key, value in sorted(self.counters.items())
+                if key.startswith("plain_relay_slot_")},
             "groups": sum(1 for g in self.groups.values()
                           if g.kind == "group" and not g.ended),
             "bodies": len(bodies),
@@ -935,7 +995,12 @@ class LockedGroupsManager:
                 self.authorized_emergency_nodes,
                 signing_fingerprint=protocol.key_fingerprint(
                     self.signing_public_key),
-                counters=self.counters),
+                counters=self.counters,
+                plain_channel_relay=self.plain_channel_relay,
+                plain_per_slot={
+                    int(key.removeprefix("plain_slot_")): value
+                    for key, value in self.counters.items()
+                    if key.startswith("plain_slot_")}),
             "counters": dict(self.counters),
             "audit_entries": len(self.access.audit.entries),
         }
@@ -1094,97 +1159,128 @@ class LockedGroupsManager:
             await self._async_handle_transport(
                 message, from_node, packet_id, channel)
             return
-        if channel in self.transport_channels:
-            return  # plain text on a private channel: never filed public
-        if channel in (
-            self.public_channel, self.emergency_channel
-        ) or channel in self.fallback_channels:
-            # Public and emergency are both public and may share one
-            # slot; the EMERGENCY: prefix sorts them into blocks.  On
-            # separate slots the slot decides.  Fallback slots are spare
-            # gateway channels (default LongFast first) for a member of
-            # the public on the wrong channel by mistake: their message
-            # is filed the same way and rebroadcast onto the real public
-            # channel so the rest of the network sees it.  Either way an
-            # emergency message is verified only from an authorized
-            # node, because anyone on a public channel can type the
-            # prefix.
-            kind, text = classify_plain(message)
-            if (
-                channel in (self.public_channel, self.emergency_channel)
-                and self.public_channel != self.emergency_channel
-            ):
-                kind = (
-                    "emergency" if channel == self.emergency_channel else "public"
-                )
-            record = {
-                "ts": int(time.time()), "from_node": from_node, "text": text,
-                "direction": "in", "packet_id": packet_id,
-                "source_channel": channel,
-            }
-            if kind == "emergency":
-                # Verified two ways: HA's own Ed25519 signature on
-                # the warning, or an authorized node with a valid
-                # packet signature.  Node numbers alone can be
-                # spoofed; the prefix alone proves nothing.
-                warning, _sig = protocol.split_emergency_signature(text)
-                signed = protocol.verify_emergency_text(
-                    text, self.signing_public_key)
-                if signed:
-                    self.counters["signed_emergency_verified"] += 1
-                    record["text"] = warning
-                record["verified"] = signed or (
-                    from_node in self.authorized_emergency_nodes
-                    and data.get("xeddsa_signed") is True
-                )
-            await self._async_append_history(kind, record)
-            self._fire_message_event(kind, None, None, packet_id)
-            if channel in self.fallback_channels:
-                await self._async_rebroadcast_fallback(
-                    kind, text, data, bool(record.get("verified")))
+        # Plain (non-locked) text from any Meshtastic app: file it
+        # by the channel it was sent on and relay it back on the
+        # SAME slot, so our app shows it in that channel chat.
+        # Sent on slot 7 (eighth channel) -> Channel 8 / slot 7.
+        # Plain text on a locked/body transport slot is plain
+        # channel chat only: never filed into a locked group,
+        # never marked locked/verified.
+        if isinstance(channel, int) and not isinstance(channel, bool) \
+                and 0 <= channel <= 7:
+            # Broadcast only. Upstream: channel broadcast has
+            # to.node null (absent in some forms); a direct message
+            # sets to.node to the destination (gateway or another
+            # node) even when a channel slot is also present. A
+            # plain DM is private to its recipient: never file it
+            # to channel/public history, never rebroadcast it.
+            if not _is_broadcast_to(to.get("node")):
+                self.counters["plain_dm_drops"] += 1
+                return
+            await self._async_handle_plain(message, data, channel,
+                                           from_node, packet_id)
 
-    async def _async_rebroadcast_fallback(
-        self, kind: str, text: str, data: dict[str, Any],
-        verified: bool = False,
-    ) -> None:
-        """Put a fallback-channel message onto the real public channel.
-
-        An unverified emergency-labelled message is rebroadcast only
-        as an unverified claim on the public channel, never as a
-        trusted EMERGENCY: warning (see models.fallback_rebroadcast).
-        """
+    async def _async_handle_plain(self, message, data, channel,
+                                  from_node, packet_id) -> None:
+        # Never relay/file the gateway's own sends (loop safety).
+        if (self.gateway_node_id is not None
+                and from_node == self.gateway_node_id):
+            self.counters["plain_own_drops"] += 1
+            return
         now = time.monotonic()
-        last = self._fallback_rebroadcast_at.get(data.get("from"), 0.0)
-        if now - last < 10.0:
-            return  # one rebroadcast per node per 10s; no amplification
-        self._fallback_rebroadcast_at[data.get("from")] = now
-        if verified and isinstance(data.get("from"), int):
-            # Bind a verified warning to the authorized node number
-            # that was actually checked, never to the claimed name
-            # in the event data (names are spoofable).
-            name = f"authorized node {data['from']}"
+        # Dedupe: same sender+slot+text inside 60s is treated as a
+        # mesh duplicate or our own relay coming back around and
+        # dropped whole (not filed again) -- so a person repeating
+        # the identical text inside 60s sees it filed/relayed once.
+        seen_key = (from_node, channel, message)
+        wire_key = (channel, message)
+        for store in (self._plain_seen, self._plain_relayed_wire):
+            for key in [k for k, at in store.items() if now - at > 120]:
+                del store[key]
+        if (now - self._plain_seen.get(seen_key, -999) < 60
+                or now - self._plain_relayed_wire.get(wire_key, -999) < 60):
+            self.counters["plain_dedupe_drops"] += 1
+            return
+        self._plain_seen[seen_key] = now
+
+        is_public_slot = channel in (
+            self.public_channel, self.emergency_channel)
+        kind, text = classify_plain(message)
+        if is_public_slot and self.public_channel != self.emergency_channel:
+            kind = ("emergency" if channel == self.emergency_channel
+                    else "public")
+        # Emergency trust rules unchanged on every slot: HA
+        # signature, or authorized node + packet signature.
+        verified = False
+        signed = False
+        if kind == "emergency":
+            warning, _sig = protocol.split_emergency_signature(text)
+            signed = protocol.verify_emergency_text(
+                text, self.signing_public_key)
+            if signed:
+                self.counters["signed_emergency_verified"] += 1
+                text = warning
+            verified = signed or (
+                from_node in self.authorized_emergency_nodes
+                and data.get("xeddsa_signed") is True)
+        if is_public_slot:
+            history_key = kind  # "public" / "emergency" blocks
+            event_kind = kind
         else:
-            name = str(
-                data.get("from_long_name") or data.get("from_short_name")
-                or data.get("from_id") or "public"
-            )
-        channel_kind, wire = fallback_rebroadcast(kind, text, name, verified)
-        if channel_kind == "emergency" and verified:
-            # HA attests this verified warning: sign the rebroadcast
-            # so apps can mark it verified on the mesh.
-            warning = wire[len(EMERGENCY_PREFIX):]
+            history_key = f"channel_{channel}"
+            event_kind = "channel"
+        record = {
+            "ts": int(time.time()), "from_node": from_node,
+            "text": text, "direction": "in",
+            "packet_id": packet_id, "source_channel": channel,
+            "channel_slot": channel, "plain": True,
+            "locked": False,
+        }
+        if kind == "emergency":
+            record["verified"] = verified
+            record["emergency_claim"] = not verified
+        await self._async_append_history(history_key, record)
+        self.counters[f"plain_slot_{channel}"] = \
+            self.counters.get(f"plain_slot_{channel}", 0) + 1
+        self._fire_message_event(event_kind, None, None, packet_id,
+                                 channel=channel)
+        # Public rule: public/emergency slot plain is NOT relayed
+        # back on public. The mesh already broadcast it to
+        # everybody on that channel (our app files it public);
+        # relaying would duplicate it and risk a loop. Every
+        # other slot relays back on its SAME slot so the far
+        # side of the gateway sees it in that channel chat.
+        if is_public_slot or not self.plain_channel_relay:
+            return
+        if signed:
+            return  # HA's own signed warning; already sent by HA
+        # Rate limit: one plain relay per node+slot per 5s.
+        rate_key = (from_node, channel)
+        if now - self._plain_relay_at.get(rate_key, -999) < 5.0:
+            self.counters["plain_rate_drops"] += 1
+            return
+        self._plain_relay_at[rate_key] = now
+        if verified and isinstance(from_node, int):
+            name = f"authorized node {from_node}"
+            warning = text
             while len(warning.encode("utf-8")) > (
                     protocol.EMERGENCY_MAX_TEXT_BYTES):
                 warning = warning[:-1]
             wire = protocol.sign_emergency_text(
                 warning, self._ensure_signing_key())
-        while len(wire.encode("utf-8")) > protocol.MAX_TEXT_BYTES:
-            wire = wire[:-1]
-        channel = (
-            self.emergency_channel if channel_kind == "emergency"
-            else self.public_channel
-        )
-        self.counters["fallback_rebroadcasts"] += 1
+        else:
+            name = str(data.get("from_long_name")
+                       or data.get("from_short_name")
+                       or data.get("from_id") or "public")
+            wire = plain_channel_wire(kind, text, name, verified)
+            while len(wire.encode("utf-8")) > protocol.MAX_TEXT_BYTES:
+                wire = wire[:-1]
+        self._plain_relayed_wire[(channel, wire)] = now
+        self.counters["plain_relays"] += 1
+        rkey = f"plain_relay_slot_{channel}"
+        self.counters[rkey] = self.counters.get(rkey, 0) + 1
+        if channel in self.fallback_channels:
+            self.counters["plain_fallback_relays"] += 1
         await self._async_send_mesh_text(wire, channel)
 
     async def _async_handle_transport(
@@ -1287,12 +1383,13 @@ class LockedGroupsManager:
 
     def _fire_message_event(
         self, kind: str, group_tag: str | None, member_id: int | None,
-        packet_id: Any,
+        packet_id: Any, channel: int | None = None,
     ) -> None:
         self.hass.bus.async_fire(EVENT_MESSAGE, {
             "kind": kind,
             "group_tag": group_tag,
             "member_id": member_id,
+            "channel": channel,
             "packet_id": packet_id if isinstance(packet_id, int) else None,
         })
 

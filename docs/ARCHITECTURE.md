@@ -13,7 +13,8 @@ proposed upstream.
   `{config_entry_id, node, message_id, data: {from, from_id, to:
   {node, channel}, gateway, message, hops_away, via_mqtt,
   xeddsa_signed, reply_id, is_reaction}}`. Channel index is the
-  gateway's own slot.
+  gateway's own slot. Channel broadcast: `to.node` is null;
+direct message: `to.node` is the destination node number.
 - Action `meshtastic.send_text`: fields `text`, `from` (gateway node
   number/id), `to`, `channel` (slot number as string or channel
   entity), `ack`, `sent_by`, `reply_id`, `is_reaction`.
@@ -146,3 +147,26 @@ proposed upstream.
   segment to reconnect to HA (later step, not built). The app
   and this integration connect over Meshtastic only.
 - Nothing here is live-proven on HA or radios yet.
+
+## Plain channel routing (v0.4.3)
+
+Plain (non-locked-envelope) text from any Meshtastic app, heard
+on any gateway slot 0-7, is filed by channel (history key
+`channel_<slot>`; public/emergency sorting unchanged on the
+public slot) and relayed back on the SAME slot with the sender
+name prefixed plainly. Example: sent on slot 7 -> filed/relayed
+slot 7, shown "Channel 8 (slot 7)"; sent on public -> Public
+chat, not relayed back (mesh already broadcast it; relay would
+duplicate/loop). Plain text on a transport/body slot is plain
+channel chat only, never a locked group message. Loop safety:
+gateway's own sends dropped, sender+slot+text dedupe window,
+relayed-wire dedupe, per-node rate limit. Broadcast only:
+upstream channel broadcast has `to.node` null; a plain direct
+message (`to.node` set, gateway or other node, slot present or
+not) is never filed to channel/public history and never
+rebroadcast (`plain_dm_drops` counter). Identical repeat text
+from the same sender on the same slot inside the 60s dedupe
+window is filed/relayed once only. Unverified emergency
+stays an unverified claim on its slot. Admin toggle
+`plain_channel_relay`, default on. Gateway must have the
+channel loaded in a slot to hear it.

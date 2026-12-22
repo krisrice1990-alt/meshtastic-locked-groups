@@ -172,3 +172,26 @@ updates. The top admin approves the body and chooses its channel
 in one signed-in step; only then do bundles and relay work.
 Reject deletes a pending body. Admin-created bodies are live
 immediately; bodies from before the gate migrate live.
+
+## Plain channel routing (v0.4.3)
+
+Plain (non-locked-envelope) text from any Meshtastic app, heard
+on any gateway slot 0-7, is filed by channel (history key
+`channel_<slot>`; public/emergency sorting unchanged on the
+public slot) and relayed back on the SAME slot with the sender
+name prefixed plainly. Example: sent on slot 7 -> filed/relayed
+slot 7, shown "Channel 8 (slot 7)"; sent on public -> Public
+chat, not relayed back (mesh already broadcast it; relay would
+duplicate/loop). Plain text on a transport/body slot is plain
+channel chat only, never a locked group message. Loop safety:
+gateway's own sends dropped, sender+slot+text dedupe window,
+relayed-wire dedupe, per-node rate limit. Broadcast only:
+upstream channel broadcast has `to.node` null; a plain direct
+message (`to.node` set, gateway or other node, slot present or
+not) is never filed to channel/public history and never
+rebroadcast (`plain_dm_drops` counter). Identical repeat text
+from the same sender on the same slot inside the 60s dedupe
+window is filed/relayed once only. Unverified emergency
+stays an unverified claim on its slot. Admin toggle
+`plain_channel_relay`, default on. Gateway must have the
+channel loaded in a slot to hear it.

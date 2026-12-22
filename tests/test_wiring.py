@@ -109,9 +109,11 @@ def test_provision_guards_wired():
 def test_emergency_wired_no_public_endpoints():
     init = _source("__init__.py")
     http = _source("http_views.py")
-    # Verified flag reaches the rebroadcast; helper marks unverified.
-    assert 'bool(record.get("verified"))' in init
-    assert "fallback_rebroadcast(kind, text, name, verified)" in init
+    # Plain channel routing: verified flag computed, unverified
+    # emergency stays an unverified claim on its same slot.
+    assert 'record["verified"] = verified' in init
+    assert "plain_channel_wire(kind, text, name, verified)" in init
+    assert "_async_handle_plain" in init
     # No public forms, no proxy trust, no token endpoints.
     for gone in ("PublicFormView", "FormTokenView", "trust_proxy",
                  "X-Forwarded-For", "/apply\"", "/recover\"",
@@ -191,7 +193,7 @@ def test_deputy_cannot_add_self():
 
 def test_verified_emergency_name_bound_to_node():
     init = _source("__init__.py")
-    body = _segment(init, "async def _async_rebroadcast_fallback",
+    body = _segment(init, "async def _async_handle_plain",
                     "async def _async_handle_transport")
     assert "authorized node" in body
     assert body.index("authorized node") < body.index("from_long_name")

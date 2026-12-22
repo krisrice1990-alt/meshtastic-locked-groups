@@ -21,13 +21,15 @@
           "public_channel": "Public channel slot",
           "transport_channel": "Default private transport channel slot",
           "fallback_channels": "Public fallback channel slots (comma-separated)",
-          "transport_channels": "Allowed private transport channel slots (comma-separated)"
+          "transport_channels": "Allowed private transport channel slots (comma-separated)",
+          "plain_channel_relay": "Relay plain channel text back on the same channel (default on)"
         },
         "description": "Channel numbers are the gateway radio's own slots (0-7). Public and emergency can share one slot. Locked bodies/groups are assigned by the admin to private transport slots: several share one slot, another set uses another. Channel assignment is done signed in on the setup page, no YAML.",
         "title": "Meshtastic Locked Groups",
         "data_description": {
-          "fallback_channels": "Spare gateway slots set to common public channels, default LongFast first. A stock device on one of these by mistake is still picked up into public chat and rebroadcast onto the real public channel. The gateway radio itself must have these channels set up in those slots.",
-          "transport_channels": "Bodies/groups are assigned to one of these private slots: several groups share one slot, another set (fire/rescue/ambulance) uses another. Default is slot 1 only. Add a slot here only after setting that private channel up on the gateway and member radios, and remove it from fallback slots."
+          "fallback_channels": "Spare gateway slots. Plain text there is filed to that channel and relayed back on the same slot. The gateway radio must have these channels loaded to hear them.",
+          "transport_channels": "Bodies/groups are assigned to one of these private slots: several groups share one slot, another set (fire/rescue/ambulance) uses another. Default is slot 1 only. Add a slot here only after setting that private channel up on the gateway and member radios, and remove it from fallback slots.",
+          "plain_channel_relay": "Plain text from any Meshtastic app is filed by channel and relayed back on the same slot (slot 7 = eighth channel). Public is filed public and not relayed back. Plain text on a locked channel stays plain, never a locked group message."
         }
       }
     }
@@ -51,12 +53,14 @@
           "public_channel": "Public channel slot",
           "transport_channel": "Default private transport channel slot",
           "fallback_channels": "Public fallback channel slots (comma-separated)",
-          "transport_channels": "Allowed private transport channel slots (comma-separated)"
+          "transport_channels": "Allowed private transport channel slots (comma-separated)",
+          "plain_channel_relay": "Relay plain channel text back on the same channel (default on)"
         },
         "title": "Meshtastic Locked Groups",
         "data_description": {
-          "fallback_channels": "Spare gateway slots set to common public channels, default LongFast first. A stock device on one of these by mistake is still picked up into public chat and rebroadcast onto the real public channel. The gateway radio itself must have these channels set up in those slots.",
-          "transport_channels": "Bodies/groups are assigned to one of these private slots: several groups share one slot, another set (fire/rescue/ambulance) uses another. Default is slot 1 only. Add a slot here only after setting that private channel up on the gateway and member radios, and remove it from fallback slots."
+          "fallback_channels": "Spare gateway slots. Plain text there is filed to that channel and relayed back on the same slot. The gateway radio must have these channels loaded to hear them.",
+          "transport_channels": "Bodies/groups are assigned to one of these private slots: several groups share one slot, another set (fire/rescue/ambulance) uses another. Default is slot 1 only. Add a slot here only after setting that private channel up on the gateway and member radios, and remove it from fallback slots.",
+          "plain_channel_relay": "Plain text from any Meshtastic app is filed by channel and relayed back on the same slot (slot 7 = eighth channel). Public is filed public and not relayed back. Plain text on a locked channel stays plain, never a locked group message."
         }
       }
     }

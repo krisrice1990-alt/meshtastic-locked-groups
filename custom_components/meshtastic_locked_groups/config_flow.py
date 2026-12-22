@@ -10,9 +10,9 @@ channel slot by default and are sorted into separate blocks by the
 EMERGENCY: prefix.  Locked bodies/groups are assigned by the admin
 to private transport slots (several share one, another set uses
 another); groups are not limited by the radio's eight slots.
-Spare slots can be public fallback channels (the default LongFast
-channel first) so a stock device on the wrong channel by mistake is
-still detected and filed into public chat.
+Plain text from any Meshtastic app is filed by channel and relayed
+back on the same slot (slot 7 = eighth channel); public is filed
+public and not relayed back.
 """
 
 from __future__ import annotations
@@ -31,12 +31,14 @@ from .const import (
     CONF_FALLBACK_CHANNELS,
     CONF_GATEWAY_NODE_ID,
     CONF_HISTORY_SIZE,
+    CONF_PLAIN_CHANNEL_RELAY,
     CONF_PUBLIC_CHANNEL,
     CONF_TRANSPORT_CHANNEL,
     CONF_TRANSPORT_CHANNELS,
     DEFAULT_EMERGENCY_CHANNEL,
     DEFAULT_FALLBACK_CHANNELS,
     DEFAULT_HISTORY_SIZE,
+    DEFAULT_PLAIN_CHANNEL_RELAY,
     DEFAULT_PUBLIC_CHANNEL,
     DEFAULT_TRANSPORT_CHANNEL,
     DEFAULT_TRANSPORT_CHANNELS,
@@ -98,6 +100,11 @@ def _schema(defaults: dict[str, Any]) -> vol.Schema:
             },
         ): selector.TextSelector(),
         vol.Required(
+            CONF_PLAIN_CHANNEL_RELAY,
+            default=defaults.get(CONF_PLAIN_CHANNEL_RELAY,
+                                 DEFAULT_PLAIN_CHANNEL_RELAY),
+        ): selector.BooleanSelector(),
+        vol.Required(
             CONF_HISTORY_SIZE,
             default=defaults.get(CONF_HISTORY_SIZE, DEFAULT_HISTORY_SIZE),
         ): selector.NumberSelector(
@@ -153,6 +160,8 @@ def _validate(user_input: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str
         CONF_TRANSPORT_CHANNELS: transports,
         CONF_FALLBACK_CHANNELS: fallback,
         CONF_AUTHORIZED_EMERGENCY_NODES: nodes,
+        CONF_PLAIN_CHANNEL_RELAY: bool(user_input.get(
+            CONF_PLAIN_CHANNEL_RELAY, DEFAULT_PLAIN_CHANNEL_RELAY)),
         CONF_HISTORY_SIZE: int(user_input[CONF_HISTORY_SIZE]),
     }
     if user_input.get(CONF_GATEWAY_NODE_ID) is not None:

@@ -60,6 +60,9 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
     if action == "set_transport_channels":
         return await manager.async_set_transport_channels(
             actor, is_admin, data.get("transport_channels"))
+    if action == "set_plain_channel_relay":
+        return await manager.async_set_plain_channel_relay(
+            actor, is_admin, data.get("enabled", True))
     if action == "set_body_channel":
         # Admin assigns body -> channel.  Heads cannot change
         # any channel, their own included.

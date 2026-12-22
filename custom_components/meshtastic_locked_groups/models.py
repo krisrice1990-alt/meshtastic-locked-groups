@@ -384,13 +384,31 @@ def fallback_rebroadcast(kind: str, text: str, name: str,
     return "public", f"{clean_name}: {text}"
 
 
+def plain_channel_wire(kind: str, text: str, name: str,
+                       verified: bool) -> str:
+    """Wire text for relaying plain channel chat on its SAME slot.
+
+    Sender name prefixed plainly (names are spoofable, never proof).
+    An unverified emergency claim stays an unverified claim with no
+    EMERGENCY: prefix, so no app sorts it as a trusted warning.
+    Verified emergency is handled/signed by the caller.
+    """
+    clean_name = "".join(c for c in str(name or "") if c.isprintable())[:32]
+    clean_name = clean_name or "public"
+    if kind == "emergency" and not verified:
+        return f"UNVERIFIED emergency claim from {clean_name}: {text}"
+    return f"{clean_name}: {text}"
+
+
 def setup_checks(*, gateway_node_id, gateway_seen: bool,
                  public_channel: int, emergency_channel: int,
                  transport_channel: int, fallback_channels,
                  authorized_emergency_nodes,
                  signing_fingerprint: str, counters: dict,
                  transport_channels=None,
-                 groups_per_slot=None) -> list[dict]:
+                 groups_per_slot=None,
+                 plain_channel_relay: bool = True,
+                 plain_per_slot=None) -> list[dict]:
     """Plain pass/warn setup list.  No secrets, and radio-side
     facts the integration cannot see are listed as manual checks,
     never faked as passes."""
@@ -451,12 +469,13 @@ def setup_checks(*, gateway_node_id, gateway_seen: bool,
             f"Fallback slots {overlap} overlap a main slot.")
     elif fallback_channels:
         add("Fallback slots", "pass",
-            f"Spare slots {sorted(fallback_channels)} catch stock "
-            "public messages on the wrong channel.")
+            f"Spare slots {sorted(fallback_channels)}: plain text "
+            "there is filed to that channel and relayed back on "
+            "the same slot (slot 7 = eighth channel).")
     else:
         add("Fallback slots", "warn",
-            "No fallback slots. Stock public messages on a wrong "
-            "channel will not be picked up.")
+            "No fallback slots listed. Plain text on any gateway "
+            "slot is still filed/relayed by channel.")
     if authorized_emergency_nodes:
         add("Authorized emergency nodes", "pass",
             f"{len(authorized_emergency_nodes)} node(s) can send "
@@ -465,6 +484,24 @@ def setup_checks(*, gateway_node_id, gateway_seen: bool,
         add("Authorized emergency nodes", "warn",
             "None set. Only HA-signed warnings verify; radio "
             "EMERGENCY: messages stay unverified.")
+    plain_counts = ""
+    if plain_per_slot:
+        plain_counts = "; plain heard per slot " + ", ".join(
+            f"slot {slot}: {count}" for slot, count in
+            sorted(plain_per_slot.items()))
+    add("Plain channel relay",
+        "pass" if plain_channel_relay else "warn",
+        ("On: plain text from any Meshtastic app is filed by "
+         "channel and relayed back on the same slot (sent on "
+         "slot 7, shown/relayed on slot 7; public filed public, "
+         "not relayed back, mesh already broadcast it). Plain "
+         "text on a locked/body channel stays plain channel "
+         "chat, never a locked group message."
+         if plain_channel_relay else
+         "Off: plain channel text is filed by channel but not "
+         "relayed back on its slot.")
+        + plain_counts
+        + f" Plain relays sent: {counters.get('plain_relays', 0)}.")
     add("Mesh relay", "pass",
         "Every locked message relays back over the mesh. App and "
         "integration connect over Meshtastic only; no app login, "
@@ -495,7 +532,9 @@ def setup_checks(*, gateway_node_id, gateway_seen: bool,
         f"{transports} has its private channel name/key, public "
         "slot is standard LongFast, node name is generic, "
         "position precision is none on public/emergency, and "
-        "upstream Meshtastic entities are admin-only in HA. Every "
+        "upstream Meshtastic entities are admin-only in HA. The "
+        "gateway must have a channel loaded in a slot to hear "
+        "plain text on it (slot 7 = eighth channel). Every "
         "member node must have its group's channel name/key in "
         "the slot its bundle says; changing a group's slot means "
         "re-provisioning its members and fixing their radios.")

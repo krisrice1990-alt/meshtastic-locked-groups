@@ -12,18 +12,24 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   key. A stock Meshtastic device or the regular Meshtastic app is
   already on it with zero setup, so a member of the public who never
   got our app or our devices is picked up straight into Public chat.
-- **Public fallback:** every spare gateway slot (2-7) is a fallback
-  channel set to a common public channel name on the default key
-  (`public`, `Public`, `Meshtastic`, `general`, and local names), so a
-  member of the public on the wrong channel by mistake is still caught. The integration files their message into Public
-  chat and rebroadcasts it onto the real public channel — except an
-  unverified emergency-labelled message, which is rebroadcast only
-  as an "UNVERIFIED emergency claim" on the public channel, never as
-  a trusted `EMERGENCY:` warning. A locked
-  message sent on the wrong channel is also still picked up, because
-  its own keys prove it. What no integration can catch: a different
-  modem preset or frequency, or a channel key the gateway does not
-  hold — the radio cannot hear or read those.
+- **Plain channel routing (regular Meshtastic app too):** plain
+  text heard on any gateway slot is filed by channel and relayed
+  back on the **same slot**, so our app shows it in that channel
+  chat — sent on slot 7, shown/relayed on slot 7 ("Channel 8
+  (slot 7)"); sent on public, filed in Public chat for everybody.
+  Public is **not** relayed back on public: the mesh already
+  broadcast it, relaying would duplicate it. Plain text on a
+  locked/body channel stays plain channel chat — never filed
+  into a locked group, never marked locked/verified. An
+  unverified emergency claim stays an unverified claim on its
+  own slot, never a trusted warning. Admin can turn plain relay
+  off (setup page / options; default on); filing stays. Gateway
+  must have a channel loaded in a slot to hear it. Broadcast
+  only: a plain direct message to the gateway or another node
+  is never filed to a channel/public chat and never
+  rebroadcast. A locked
+  message sent on the wrong channel is still picked up, because
+  its own keys prove it.
 - The public sees one plain channel carrying both **public chat** and
   **emergency warnings**, sorted into separate blocks by an
   `EMERGENCY:` prefix. Nothing else.
@@ -191,11 +197,11 @@ mesh to reconnect to Home Assistant (later step, not built).
   controls it: Home Assistant sends warnings only through the admin
   service and marks incoming emergency messages verified only from
   an authorized department node number **with a valid packet
-  signature**, and a verified fallback rebroadcast is labelled by
+  signature**, and a verified plain relay is labelled by
   the authorized node number that was checked, not by the claimed
-  node name. An unverified emergency-labelled message heard on a
-  fallback slot is rebroadcast only as an unverified claim on the
-  public channel, never as a trusted warning. A plain Meshtastic channel cannot
+  node name. An unverified emergency-labelled message is relayed
+  only as an unverified claim on its own slot, never as a
+  trusted warning. A plain Meshtastic channel cannot
   stop someone who holds its key from transmitting on it. HA
   warnings are Ed25519-signed and the app marks Verified only on a
   valid signature (or authorized node + packet signature); unsigned
@@ -238,7 +244,9 @@ envelopes/bundles do not work, fresh bundles carry the server
 public key. v0.4.1: per-body channel assignment, admin only.
 v0.4.2: approval gate — a head-submitted body is created but
 not live until the top admin approves it and chooses its
-channel; reject/suspend included. Offline tests pass (53).
+channel; reject/suspend included. v0.4.3: plain channel
+routing — plain text filed/relayed by same slot, public filed
+public not relayed back. Offline tests pass (58).
 Not live-proven yet on Home
 Assistant or radios; that live test is the verdict.
 
@@ -256,11 +264,10 @@ Assistant or radios; that live test is the verdict.
      Bodies/groups are assigned to these slots by the admin; add a
      slot in the integration options only after setting that
      channel up on the gateway and member radios.
-   - Fallback slots (default 2-7, minus any transport slots): spare slots set to common public
-     channel names on the default key (`public`, `Public`,
-     `Meshtastic`, `general`, local names), so a stock device on the
-     wrong channel by mistake is still heard. A slot left unset or
-     set to something else simply catches nothing.
+   - Other slots (2-7): load whatever channels your network uses.
+     Plain text heard there is filed to that channel and relayed
+     back on the same slot. A slot with no channel loaded hears
+     nothing.
    Note the gateway's node number, and the node numbers of any
    department nodes allowed to send verified emergency warnings.
 2. Copy `custom_components/meshtastic_locked_groups` into the Home
