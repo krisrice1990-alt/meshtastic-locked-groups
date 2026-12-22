@@ -412,6 +412,33 @@ class AccessState:
                 count += 1
         return count
 
+    def private_requests_for(self, actor: str) -> list[dict[str, Any]]:
+        """Requests the actor is a party to, with direction + other name.
+
+        Keeps every existing field and adds ``direction``
+        ("incoming" when the actor is the recipient, else
+        "outgoing") plus the other party's ``display_name`` /
+        ``username`` so clients need not guess from user ids.
+        The other party's email is never included.  Non-parties
+        see nothing.
+        """
+        out: list[dict[str, Any]] = []
+        for req in self.private_requests.values():
+            if actor not in (req.from_user_id, req.to_user_id):
+                continue
+            incoming = actor == req.to_user_id
+            other_id = req.from_user_id if incoming else req.to_user_id
+            account = self.accounts.get(other_id)
+            username = account.username if account else ""
+            display_name = (account.display_name if account else "") \
+                or username
+            item = req.to_dict()
+            item["direction"] = "incoming" if incoming else "outgoing"
+            item["display_name"] = display_name
+            item["username"] = username
+            out.append(item)
+        return out
+
     # -- persistence -----------------------------------------------------------
 
     def to_dict(self) -> dict[str, Any]:

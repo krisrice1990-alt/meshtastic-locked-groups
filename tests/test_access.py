@@ -162,3 +162,57 @@ def test_access_state_serialization_roundtrip():
     assert restored.is_blocked("u1", "u2")
     assert restored.audit.entries[0]["action"] == "login_relevant"
     assert restored.form_secret == state.form_secret
+
+
+def test_private_requests_direction_and_other_name():
+    state = access.AccessState()
+    state.upsert_account("u1", username="sam", email="sam@example.org",
+                         display_name="Sam Trail")
+    state.upsert_account("u2", username="jo", email="jo@example.org")
+    req = state.add_private_request("u1", "u2")
+    assert req is not None
+
+    incoming = state.private_requests_for("u2")
+    assert len(incoming) == 1
+    item = incoming[0]
+    # Existing fields kept for older clients.
+    assert item["id"] == req.id
+    assert item["from_user_id"] == "u1"
+    assert item["to_user_id"] == "u2"
+    assert item["status"] == "pending"
+    assert item["created_at"] == req.created_at
+    assert item["group_tag"] == ""
+    # New fields: direction + the other party (the sender).
+    assert item["direction"] == "incoming"
+    assert item["display_name"] == "Sam Trail"
+    assert item["username"] == "sam"
+    assert "email" not in item
+    assert "sam@example.org" not in str(item)
+
+    outgoing = state.private_requests_for("u1")
+    assert len(outgoing) == 1
+    assert outgoing[0]["direction"] == "outgoing"
+    # Display name falls back to username when none is set.
+    assert outgoing[0]["display_name"] == "jo"
+    assert outgoing[0]["username"] == "jo"
+    assert "email" not in outgoing[0]
+    assert "jo@example.org" not in str(outgoing[0])
+
+    # A non-party sees nothing.
+    assert state.private_requests_for("u-stranger") == []
+    assert state.private_requests_for("") == []
+
+
+def test_private_requests_name_empty_without_account():
+    state = access.AccessState()
+    state.upsert_account("u1", username="sam", email="sam@example.org")
+    # u2 has no account record at all.
+    assert state.add_private_request("u1", "u2") is not None
+    outgoing = state.private_requests_for("u1")
+    assert outgoing[0]["direction"] == "outgoing"
+    assert outgoing[0]["display_name"] == ""
+    assert outgoing[0]["username"] == ""
+    incoming = state.private_requests_for("u2")
+    assert incoming[0]["direction"] == "incoming"
+    assert incoming[0]["display_name"] == "sam"
+    assert incoming[0]["username"] == "sam"

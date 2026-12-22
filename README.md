@@ -55,7 +55,7 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   and websocket commands. The `meshtastic_locked_groups_message` event
   carries ids only, never message text.
 
-## Roles, setup page, applications, recovery, private chat (v0.3.0)
+## Roles, setup page, applications, recovery, private chat (v0.3.1)
 
 - **Roles:** Home Assistant admins are over everything. Each body
   (club/department) has heads who run only their own body: create
@@ -97,6 +97,9 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   request/accept/decline/block, request limits and expiry. It is
   a locked group of two on the same MLG1 model and transport
   channel, history sealed apart. Either side can block or end it.
+  The `private_requests` list carries each request's direction
+  (incoming/outgoing) and the other party's display name/username
+  (never their email), and only to the two parties.
 - **Audit:** logins-relevant and administrative actions recorded
   (account, action, time, source where available), never message
   content or secrets, bounded to the newest 5000 entries. Admins
@@ -165,7 +168,7 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
 
 ## Status
 
-v0.3.0. Offline tests pass (protocol + access control). Not yet proven on a live Home
+v0.3.1. Offline tests pass (protocol + access control). Not yet proven on a live Home
 Assistant or live radios. The app side (locking on the phone,
 provisioning import, group chat blocks) is a separate build that must
 implement docs/PROTOCOL.md exactly.

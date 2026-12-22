@@ -136,9 +136,7 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
             actor, str(data.get("lookup", "")), source)
     if action == "private_requests":
         manager.access.expire_private_requests()
-        mine = [r.to_dict() for r in manager.access.private_requests.values()
-                if actor in (r.from_user_id, r.to_user_id)]
-        return {"requests": mine}
+        return {"requests": manager.access.private_requests_for(actor)}
     if action == "private_respond":
         return await manager.async_private_respond(
             actor, str(data.get("request_id", "")),
