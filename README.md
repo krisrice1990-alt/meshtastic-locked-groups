@@ -7,7 +7,7 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
 
 Privacy, chat rules, admin access, and honest limits: [POLICY.md](POLICY.md) — same words in the app and on the setup web page.
 
-You can use the integration without the app. The app is optional, it goes with the integration.
+You need both. You cannot use the integration without the app.
 
 ## The app
 
