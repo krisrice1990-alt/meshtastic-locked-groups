@@ -6,6 +6,7 @@
 
 [![Integration](https://img.shields.io/badge/integration-v0.6.1-blue)](custom_components/meshtastic_locked_groups/manifest.json)
 [![App](https://img.shields.io/badge/app-v1.36-green)](app/README.md)
+[![Downloads](https://img.shields.io/github/downloads/krisrice1990-alt/meshtastic-locked-groups/total)](https://github.com/krisrice1990-alt/meshtastic-locked-groups/releases)
 [![Support](https://img.shields.io/badge/support-PayPal-00457C?logo=paypal&logoColor=white)](https://paypal.me/ricearoni420)
 
 A Home Assistant integration and an Android app that work as one system.
