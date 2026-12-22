@@ -28,38 +28,41 @@ proposed upstream.
    Uplink envelopes open only with the member credential; sorted by
    group tag into that group's history; relayed locked to the group.
 2. **Lock each department's group inside HA** — built for the HA
-   surface: no entities, admin-only services/websocket, event carries
+   surface: no entities, admin-only services + local setup page, event carries
    ids only, history sealed per group. Home Assistant admin/backup
    access still reads everything; that is inherent to HA holding keys.
 3. **Emergency listen-only for the public** — partial, by physics.
-   HA sends warnings only via the admin service and marks incoming
-   emergency traffic verified only from authorized node numbers. A
-   plain channel key lets its holder transmit; no integration can stop
-   that radio-side. Full enforcement needs signed warnings the public
-   app verifies (Ed25519; signature eats ~64 of 200 bytes) — later
-   step, app + HA together.
+   HA warnings are now Ed25519-signed (v0.4.0) and the app marks
+   Verified only on a valid signature or an authorized node with a
+   valid packet signature. A plain channel key still lets its
+   holder transmit unsigned warnings; no integration can stop that
+   radio-side, they just show Unverified.
 4. **Hide locked channels from the public in HA** — built here (no
    entities/panel for non-admins). Upstream's own entities and Mesh
    Chat must be kept admin-only or off, and department nodes not
    selected upstream; that is gateway setup, documented in README.
 5. **Prove who sent a locked message** — built. Per-member uplink key;
    impersonation needs that member's secret. Shared/lost device proves
-   the credential, not the person, until revoked.
+   the credential, not the person, until revoked. Relay proof is the
+   HA Ed25519 signature on every downlink part (v0.4.0): the group key
+   alone would let any member forge a relay naming someone else, so
+   apps drop unsigned/forged relays.
 6. **Key handling in HA** — built: create group, add member
    (provisioning bundle), revoke member, rotate key with per-member
    key updates. Offline members miss rotation updates and need a
    re-send or re-provision; app must surface that.
 7. **Store each group's history locked apart** — built. One sealed
    store per group tag; public and emergency histories separate.
-   Records sealed under the group key/epoch; previous epoch key kept
-   so history survives one rotation.
+   Records sealed under the group key/epoch; every epoch key kept
+   sealed in HA storage so history survives any number of rotations.
 8. **More than 6 locked groups on one gateway** — built. One private
    transport channel carries all groups, and public chat + emergency
    warnings share one public channel (sorted by EMERGENCY: prefix),
    so the gateway uses 2 of 8 slots and the rest stay free.
    The real limit becomes mesh airtime: every group message crosses
-   the mesh twice (uplink + relay downlink) — unless presence
-   check-ins say every other member is online (see Relay model).
+   the mesh twice (uplink + signed relay downlink). That double
+   crossing is the design: the phone app is Meshtastic-network only
+   and internet is never a message path.
 9. **Hide node names and positions from the public** — setup, not
    code. Position precision none on public/emergency, generic node
    names, department nodes unselected upstream. A node broadcasting
@@ -73,50 +76,60 @@ proposed upstream.
   one history of record, at the cost of double airtime and Home
   Assistant/gateway being required for group delivery. Public and
   emergency plain channels keep working without HA.
-- **Presence check-in (v0.3.3)**: the app says "I'm here" (no
-  location/content) on login/resume and every 2 min while logged
-  in; fresh = 5 min on the server clock, memory-only. Locked
-  group/private chat relays over the mesh only if a member other
-  than the sender is not fresh (stale/absent/radio-only/app-closed
-  all relay). All fresh = they read off HA, second crossing
-  skipped, history still stored. HA restart = nobody present =
-  relay. Presence is private (counts in diagnostics only, never
-  in member payloads). Key rotation/provisioning/public/emergency
-  always send. `always_relay` config forces relay every time.
+- **No presence, relay always (v0.4.0)**: the v0.3.3 presence
+  check-in was removed on Kris's order. Locked relay always fires
+  over the mesh; there is no check-in, no relay gating, and no
+  send-through-server path anywhere. No websocket API at all.
+- **Internet = fallback backhaul only (later step, not built)**:
+  internet/Starlink is only for when a node or segment drops and
+  loses its mesh connection to the other line — then that segment
+  reconnects back through Starlink to Home Assistant. The phone app
+  never uses internet. No MQTT/backhaul code in this build.
+- **Splitting (v0.4.0)**: whole locked messages cap at 304 bytes in
+  up to 8 parts (signed downlink chunk 38 bytes is the tight side).
+  Out-of-order/duplicate parts handled; conflicting parts drop the
+  whole set; incomplete sets expire in 10 minutes, bounded memory.
+- **Setup checker (v0.4.0)**: diagnostics + setup page show a plain
+  pass/warn/manual list (gateway, slots, authorized nodes, notify,
+  signing fingerprint, counters). Radio-side name/position/slot keys
+  cannot be verified from the integration and are listed as manual
+  checks, never faked as passes.
 - **Text envelopes, not a custom portnum**: upstream send is text-only,
   so locked traffic rides as text on the transport channel. Base85
-  keeps the size cost down (114/108 byte messages).
+  keeps the size cost down (304-byte whole messages, split).
 - **Single gateway config**: one entry, one gateway node number,
   public/emergency slot (shared by default) plus transport slot. Multi-gateway (same groups heard/sent through
   several gateways, per-gateway channel maps) is a later step; packet
   dedupe by (sender, packet id) is already in.
 
-## Roles and access (v0.3.0, built, not live-proven)
+## Roles and access (offline scope)
 
-- Model: a body (club/department) holds rooms; every room is its own
-  locked Group with its own key/tag sharing one `body_id`. Head
-  authority is scoped to the body, deputy is a reduced head, worker
-  is chats only, HA admin is over everything. Role checks run
-  server-side in one dispatcher shared by the setup page HTTP action
-  endpoint and the websocket `action` command.
+- Model: a body (club/department) holds rooms; every room is its
+  own locked Group with its own key/tag sharing one `body_id`.
+  Head authority is scoped to the body, deputy is a reduced head,
+  worker is chats only, HA admin is over everything. Role checks
+  run server-side in one dispatcher behind the local setup page
+  HTTP action endpoint (HA login required). There is no
+  websocket API, no public endpoint, and no app login.
 - Setup page: integration-served, self-contained HTML, HA login
-  token same-origin, no secrets in the page. Public endpoints
-  (apply/recover/reset) are rate-limited, bot-checked offline
-  (honeypot + HMAC time-trap), and answer generically.
-- Applications pending = walled off. Approval creates group + head
-  member + HA login linkage; head sets password via one-time token.
-- Recovery tokens hashed, single-use, one-hour. Username recovery
-  emailed to contact on file only. MFA reset = head confirm +
-  admin approve, then HA MFA disable; never by email.
-- Private chat = locked group of two (`kind="private"`), exact
-  username/email lookup from the account registry, accept/block,
-  anti-spam limits, sealed history apart, end = revoke + rotate.
+  token same-origin, no secrets in the page, local management
+  only — never tunnel-exposed. Accounts/groups are created by
+  admin/head here, offline. No applications, no recovery, no
+  email, no contacts.
+- Provisioning: bundle shown once on the setup page, handed over
+  in person / by QR, pasted into the app. That is the member's
+  whole credential; workers need no HA login.
+- Private chat = locked group of two (`kind="private"`), created
+  by admin/head naming both people; each is provisioned by
+  bundle. No lookup/request/block. End = revoke + rotate.
+  Sealed history apart in HA; no history read surface exists —
+  the signed mesh downlink is the only receive path.
 - Audit log persisted with access state, bounded 5000, no message
   content/secrets; admin all, head/deputy own body.
-- Diagnostics: counts, epochs, pending queues, failed/replay/
-  unknown/stale envelope counters. No message content. Node/radio
-  health belongs to the upstream Meshtastic integration, not here.
-- Limits: HA username/password creation and reset use the built-in
-  auth provider's internal API when present, with the exact limit
-  reported otherwise. Email needs a configured notify service.
-  Nothing here is live-proven on HA or radios yet.
+- Diagnostics: counts, epochs, failed/replay/unknown/stale
+  envelope counters, setup checks. No message content. Node/
+  radio health belongs to the upstream Meshtastic integration.
+- Internet/Starlink: backup backhaul only for a dropped node
+  segment to reconnect to HA (later step, not built). The app
+  and this integration connect over Meshtastic only.
+- Nothing here is live-proven on HA or radios yet.

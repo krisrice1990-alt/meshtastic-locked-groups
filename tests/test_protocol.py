@@ -18,31 +18,33 @@ from meshtastic_locked_groups.models import create_group  # noqa: E402
 def test_uplink_roundtrip_and_size():
     group = create_group("Rescue")
     member = group.add_member("Member One")
-    text = protocol.seal_uplink(
+    parts = protocol.seal_uplink_parts(
         group_key=group.group_key, member_secret=member.secret,
         group_tag=group.tag, member_id=member.member_id, epoch=group.epoch,
-        counter=1, text="Bridge is out at the crossing",
+        first_counter=1, message_id=1, text="Bridge is out at the crossing",
     )
-    assert len(text.encode()) <= 200
-    envelope = protocol.parse(text)
+    assert len(parts) == 1
+    assert len(parts[0].encode()) <= 200
+    envelope = protocol.parse(parts[0])
     assert envelope is not None
-    assert protocol.open_uplink(
-        envelope, group_key=group.group_key, member_secret=member.secret
-    ) == "Bridge is out at the crossing"
+    msg_id, idx, count, chunk = protocol.open_uplink_part(
+        envelope, group_key=group.group_key, member_secret=member.secret)
+    assert (msg_id, idx, count) == (1, 0, 1)
+    assert chunk == b"Bridge is out at the crossing"
 
 
 def test_uplink_wrong_member_secret_fails():
     group = create_group("Rescue")
     member = group.add_member("Member One")
     other = group.add_member("Member Two")
-    text = protocol.seal_uplink(
+    text = protocol.seal_uplink_parts(
         group_key=group.group_key, member_secret=member.secret,
         group_tag=group.tag, member_id=member.member_id, epoch=group.epoch,
-        counter=1, text="hello",
-    )
+        first_counter=1, message_id=1, text="hello",
+    )[0]
     envelope = protocol.parse(text)
     with pytest.raises(protocol.ProtocolError):
-        protocol.open_uplink(
+        protocol.open_uplink_part(
             envelope, group_key=group.group_key, member_secret=other.secret
         )
 
@@ -50,53 +52,74 @@ def test_uplink_wrong_member_secret_fails():
 def test_tampered_envelope_fails():
     group = create_group("Rescue")
     member = group.add_member("Member One")
-    text = protocol.seal_uplink(
+    text = protocol.seal_uplink_parts(
         group_key=group.group_key, member_secret=member.secret,
         group_tag=group.tag, member_id=member.member_id, epoch=group.epoch,
-        counter=1, text="hello",
-    )
+        first_counter=1, message_id=1, text="hello",
+    )[0]
     tampered = text[:-2] + ("AA" if not text.endswith("AA") else "BB")
     envelope = protocol.parse(tampered)
     with pytest.raises(protocol.ProtocolError):
-        protocol.open_uplink(
+        protocol.open_uplink_part(
             envelope, group_key=group.group_key, member_secret=member.secret
         )
 
 
 def test_downlink_roundtrip():
     group = create_group("Public Works")
-    text = protocol.seal_downlink(
+    private, public = protocol.new_signing_keypair()
+    parts = protocol.seal_downlink_parts(
         group_key=group.group_key, group_tag=group.tag, epoch=group.epoch,
-        counter=1, sender_member_id=3, timestamp=1_700_000_000,
-        text="Plow leaving the depot",
+        first_counter=1, sender_member_id=3, timestamp=1_700_000_000,
+        message_id=7, text="Plow leaving the depot",
+        signing_private_key=private,
     )
-    assert len(text.encode()) <= 200
-    envelope = protocol.parse(text)
-    sender, ts, plain = protocol.open_downlink(envelope, group_key=group.group_key)
-    assert (sender, ts, plain) == (3, 1_700_000_000, "Plow leaving the depot")
+    assert len(parts) == 1
+    assert len(parts[0].encode()) <= 200
+    envelope = protocol.parse(parts[0])
+    sender, ts, msg_id, idx, count, chunk = protocol.open_downlink_part(
+        envelope, group_key=group.group_key, server_public_key=public)
+    assert (sender, ts, msg_id, idx, count) == (3, 1_700_000_000, 7, 0, 1)
+    assert chunk == b"Plow leaving the depot"
 
 
 def test_max_lengths():
-    # Uplink plaintext budget, downlink loses 6 bytes to sender+timestamp.
+    # Envelope plaintext 114; signed downlink chunk 38 after the
+    # 64-byte signature + 12-byte meta; whole message cap 8x38=304.
     assert protocol.max_plaintext_bytes() == 114
+    assert protocol.max_downlink_chunk_bytes() == 38
+    assert protocol.max_uplink_chunk_bytes() == 108
+    assert protocol.max_message_bytes() == 304
     group = create_group("Club")
     member = group.add_member("Member One")
-    ok = "x" * 114
-    protocol.seal_uplink(
+    private, _public = protocol.new_signing_keypair()
+    parts = protocol.seal_uplink_parts(
         group_key=group.group_key, member_secret=member.secret,
         group_tag=group.tag, member_id=member.member_id, epoch=group.epoch,
-        counter=1, text=ok,
+        first_counter=1, message_id=1, text="x" * 304,
     )
+    assert len(parts) == 3  # uplink chunks are 108 bytes
+    assert all(len(part.encode()) <= 200 for part in parts)
     with pytest.raises(protocol.ProtocolError):
-        protocol.seal_uplink(
+        protocol.seal_uplink_parts(
             group_key=group.group_key, member_secret=member.secret,
             group_tag=group.tag, member_id=member.member_id,
-            epoch=group.epoch, counter=2, text="x" * 115,
+            epoch=group.epoch, first_counter=10, message_id=2,
+            text="x" * 305,
         )
+    down = protocol.seal_downlink_parts(
+        group_key=group.group_key, group_tag=group.tag, epoch=group.epoch,
+        first_counter=1, sender_member_id=1, timestamp=1,
+        message_id=3, text="x" * 304, signing_private_key=private,
+    )
+    assert len(down) == 8
+    assert all(len(part.encode()) == 200 for part in down)
     with pytest.raises(protocol.ProtocolError):
-        protocol.seal_downlink(
-            group_key=group.group_key, group_tag=group.tag, epoch=group.epoch,
-            counter=1, sender_member_id=1, timestamp=1, text="x" * 109,
+        protocol.seal_downlink_parts(
+            group_key=group.group_key, group_tag=group.tag,
+            epoch=group.epoch, first_counter=20, sender_member_id=1,
+            timestamp=1, message_id=4, text="x" * 305,
+            signing_private_key=private,
         )
 
 

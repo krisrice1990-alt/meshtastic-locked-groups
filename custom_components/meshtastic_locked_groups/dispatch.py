@@ -1,4 +1,4 @@
-"""One server-side action dispatcher for the setup page and websocket.
+"""One server-side action dispatcher for the local setup page.
 
 Every action re-checks the caller's role here / in the manager.  The
 page and app hold no authority of their own.
@@ -25,19 +25,8 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
     if data.get("group_tag"):
         group = manager.group_by_tag_hex(str(data["group_tag"]))
 
-    if action == "check_in":
-        # Presence only: "I'm here", no location/content.  Needs a
-        # real logged-in user; an admin flag alone is not a person.
-        return await manager.async_check_in(actor, source)
     if action == "me":
         return manager.me_payload(user_id, is_admin)
-    if action == "set_my_contact":
-        # Username must match the HA login; email stays pending until
-        # the emailed token is entered (see manager.async_set_my_contact).
-        return await manager.async_set_my_contact(actor, data, source)
-    if action == "verify_email":
-        return await manager.async_verify_email(
-            actor, str(data.get("token", "")), source)
     if action == "create_group":
         if not is_admin:
             raise Unauthorized
@@ -48,9 +37,6 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
         await manager.async_save_state()
         return {"group_tag": room.tag_hex, "name": room.name,
                 "body_id": room.body_id}
-    if action == "reset_worker_password" and group is not None:
-        return await manager.async_reset_worker_password(
-            actor, is_admin, group, int(data["member_id"]), source)
     if action == "create_room" and group is not None:
         room = await manager.async_create_room(
             actor, is_admin, group, str(data.get("name", "")).strip() or "Room")
@@ -83,8 +69,6 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
             group, str(data.get("name", "")).strip() or "Member",
             node_id=data.get("node_id"),
             user_id=str(data.get("user_id", "")) or None, role=role,
-            email=str(data.get("email", "")),
-            username=str(data.get("username", "")),
             actor=actor, is_admin=is_admin)
         manager.audit(actor, "add_member", target=str(member.member_id),
                       body_id=group.body_id or group.tag_hex, source=source)
@@ -92,7 +76,9 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
                 group.body_id or group.tag_hex, actor) == "head":
             # Bundle shown once, to the head/admin who asked.  Claim
             # first, then save, so shown-once survives a restart.
-            bundle = group.claim_bundle(member, actor)
+            bundle = group.claim_bundle(
+                member, actor,
+                server_public_key=manager.signing_public_key)
             manager.audit(actor, "provisioning_shown",
                           target=str(member.member_id),
                           body_id=group.body_id or group.tag_hex,
@@ -102,7 +88,7 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
                     "provisioning_bundle": bundle}
         await manager.async_save_state()
         # Deputy added the member but never sees another member's
-        # bundle; the member claims their own, or a head/admin shows it.
+        # bundle; a head/admin shows it to the member offline.
         return {"member_id": member.member_id,
                 "provisioning_bundle": None,
                 "limit": "bundle not shown to deputy; member claims "
@@ -127,18 +113,6 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
         return await manager.async_provision_bundle(
             actor, is_admin, group, int(data["member_id"]),
             reissue=bool(data.get("reissue")), source=source)
-    if action == "applications":
-        if not is_admin:
-            raise Unauthorized
-        manager.access.expire_applications()
-        return {"applications": [a.public_dict() for a in
-                                 manager.access.applications.values()
-                                 if a.status == "pending"]}
-    if action == "decide_application":
-        return await manager.async_decide_application(
-            actor, is_admin, str(data.get("application_id", "")),
-            bool(data.get("approve")), source,
-            head_user_id=str(data.get("head_user_id", "")))
     if action == "diagnostics":
         if not is_admin:
             raise Unauthorized
@@ -155,29 +129,10 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
         if not bodies:
             raise Unauthorized
         return {"entries": manager.access.audit.for_bodies(bodies)[-500:]}
-    if action == "mfa_requests":
-        return {"requests": manager.access.mfa_requests_for(
-            actor, is_admin, manager.bodies_with_role(actor, ("head",)))}
-    if action == "mfa_reset":
-        return await manager.async_mfa_reset(
-            actor, is_admin, user_id=str(data.get("user_id", actor)),
-            stage=str(data.get("stage", "request")),
-            request_id=str(data.get("request_id", "")), source=source)
-    if action == "private_request":
-        return await manager.async_private_request(
-            actor, str(data.get("lookup", "")), source)
-    if action == "private_requests":
-        return {"requests": manager.access.private_requests_for(actor)}
-    if action == "private_respond":
-        return await manager.async_private_respond(
-            actor, str(data.get("request_id", "")),
-            bool(data.get("accept")), source)
-    if action == "private_claim" and group is not None:
-        return {"provisioning_bundle":
-                await manager.async_private_claim_bundle(actor, group.tag_hex)}
-    if action == "block":
-        return await manager.async_block_user(
-            actor, str(data.get("lookup", "")), source)
+    if action == "create_private":
+        return await manager.async_create_private(
+            actor, is_admin, str(data.get("name", "")),
+            list(data.get("members") or []))
     if action == "end_private" and group is not None:
         return await manager.async_end_private(actor, is_admin, group.tag_hex)
     raise HomeAssistantError(f"unknown action {action!r}")

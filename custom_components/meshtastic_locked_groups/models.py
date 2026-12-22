@@ -91,8 +91,13 @@ class Group:
     name: str
     epoch: int
     group_key: bytes
-    # Previous epoch key, kept only so history sealed under it stays
-    # readable after a rotation.  Never used for new messages.
+    # Every epoch key ever used, kept sealed in HA storage so
+    # history stays readable across any number of rotations.
+    # Old epoch keys are never used for new messages and are never
+    # sent to members; a revoked member gets no new epoch key.
+    epoch_keys: dict[int, bytes] = field(default_factory=dict)
+    # Previous epoch (last rotation), kept in the saved form for
+    # downgrade compatibility; epoch_keys is the real store.
     previous_epoch: int | None = None
     previous_group_key: bytes | None = None
     members: dict[int, Member] = field(default_factory=dict)
@@ -115,6 +120,11 @@ class Group:
         self.downlink_counter += 1
         return self.downlink_counter
 
+    def key_for_epoch(self, epoch: int) -> bytes | None:
+        if epoch == self.epoch:
+            return self.group_key
+        return self.epoch_keys.get(epoch)
+
     def add_member(
         self, name: str, node_id: int | None = None, user_id: str | None = None,
         role: str = "worker",
@@ -133,10 +143,12 @@ class Group:
         rotation their app holds a dead group key and their member secret
         no longer opens uplinks because the epoch and salt changed.
         """
+        self.epoch_keys[self.epoch] = self.group_key
         self.previous_epoch = self.epoch
         self.previous_group_key = self.group_key
         self.epoch += 1
         self.group_key = protocol.new_key()
+        self.epoch_keys[self.epoch] = self.group_key
         envelopes = []
         for member in self.members.values():
             if member.revoked:
@@ -152,7 +164,9 @@ class Group:
         return envelopes
 
     def claim_bundle(self, member: Member, actor: str,
-                     reissue: bool = False) -> dict[str, Any] | None:
+                     reissue: bool = False,
+                     server_public_key: bytes | None = None,
+                     ) -> dict[str, Any] | None:
         """Shown-once bundle disclosure.  First show marks the member;
         a repeat returns None unless reissue=True (callers restrict
         reissue to head/admin and audit it)."""
@@ -160,13 +174,22 @@ class Group:
             return None
         member.bundle_shown_at = int(time.time())
         member.bundle_shown_by = actor
-        return self.provisioning_bundle(member)
+        return self.provisioning_bundle(
+            member, server_public_key=server_public_key)
 
-    def provisioning_bundle(self, member: Member) -> dict[str, Any]:
+    def provisioning_bundle(
+        self, member: Member,
+        server_public_key: bytes | None = None,
+    ) -> dict[str, Any]:
         """Everything one member app needs.  Contains secrets: hand it to
-        that member only, over a channel you trust (in person / QR)."""
+        that member only, over a channel you trust (in person / QR).
+        The server PUBLIC key is not a secret: the app uses it to
+        verify HA signed every relay.  The private key never leaves
+        HA storage and is never in a bundle."""
         return {
-            "format": "mlg1-provisioning",
+            "format": "mlg2-provisioning",
+            "server_public_key": (
+                _b64(server_public_key) if server_public_key else None),
             "group_tag": self.tag_hex,
             "group_name": self.name,
             "epoch": self.epoch,
@@ -206,6 +229,10 @@ class Group:
             "name": self.name,
             "epoch": self.epoch,
             "group_key": _b64(self.group_key),
+            "epoch_keys": {
+                str(epoch): _b64(key)
+                for epoch, key in sorted(self.epoch_keys.items())
+            },
             "previous_epoch": self.previous_epoch,
             "previous_group_key": (
                 _b64(self.previous_group_key) if self.previous_group_key else None
@@ -238,6 +265,19 @@ class Group:
             downlink_counter=int(data.get("downlink_counter", 0)),
             created_at=int(data.get("created_at", 0)),
         )
+        # Epoch keys: new store wins; an old save with only the
+        # previous epoch migrates to {previous, current}.
+        epoch_keys: dict[int, bytes] = {}
+        for epoch_text, key_text in (data.get("epoch_keys") or {}).items():
+            try:
+                epoch_keys[int(epoch_text)] = _unb64(key_text)
+            except (ValueError, TypeError):
+                continue
+        if group.previous_epoch is not None and group.previous_group_key:
+            epoch_keys.setdefault(group.previous_epoch,
+                                  group.previous_group_key)
+        epoch_keys[group.epoch] = group.group_key
+        group.epoch_keys = epoch_keys
         for member_data in data.get("members", []):
             member = Member.from_dict(member_data)
             group.members[member.member_id] = member
@@ -268,6 +308,7 @@ def create_group(
     group = Group(tag=protocol.new_group_tag(), name=name, epoch=1,
                   group_key=protocol.new_key(), body_name=body_name or name,
                   kind=kind)
+    group.epoch_keys = {group.epoch: group.group_key}
     group.body_id = body_id or group.tag_hex
     return group
 
@@ -312,3 +353,98 @@ def fallback_rebroadcast(kind: str, text: str, name: str,
     if kind == "emergency":
         return "public", f"UNVERIFIED emergency claim from {clean_name}: {text}"
     return "public", f"{clean_name}: {text}"
+
+
+def setup_checks(*, gateway_node_id, gateway_seen: bool,
+                 public_channel: int, emergency_channel: int,
+                 transport_channel: int, fallback_channels,
+                 authorized_emergency_nodes,
+                 signing_fingerprint: str, counters: dict) -> list[dict]:
+    """Plain pass/warn setup list.  No secrets, and radio-side
+    facts the integration cannot see are listed as manual checks,
+    never faked as passes."""
+    checks = []
+
+    def add(name, status, detail):
+        checks.append({"name": name, "status": status,
+                       "detail": detail})
+
+    if gateway_node_id is None:
+        add("Gateway node", "warn",
+            "No gateway node id set. Sends go out whichever "
+            "gateway hears them; set it so only your gateway sends.")
+    elif gateway_seen:
+        add("Gateway node", "pass",
+            f"Gateway node {gateway_node_id} set and heard in "
+            "upstream events.")
+    else:
+        add("Gateway node", "warn",
+            f"Gateway node {gateway_node_id} set but not heard yet. "
+            "Check the gateway radio is on and upstream sees it.")
+    slots = {"public": public_channel, "emergency": emergency_channel,
+             "transport": transport_channel}
+    if not all(0 <= v <= 7 for v in slots.values()):
+        add("Channel slots", "warn",
+            f"Slot out of range 0-7: {slots}.")
+    elif transport_channel in (public_channel, emergency_channel):
+        add("Channel slots", "warn",
+            "Transport slot is the same as public/emergency. Locked "
+            "traffic needs its own private slot.")
+    else:
+        shared = ("public and emergency share slot "
+                  f"{public_channel}" if public_channel == emergency_channel
+                  else f"public slot {public_channel}, emergency "
+                       f"slot {emergency_channel}")
+        add("Channel slots", "pass",
+            f"{shared}; locked transport slot {transport_channel}.")
+    overlap = sorted(set(fallback_channels) & {
+        public_channel, emergency_channel, transport_channel})
+    if overlap:
+        add("Fallback slots", "warn",
+            f"Fallback slots {overlap} overlap a main slot.")
+    elif fallback_channels:
+        add("Fallback slots", "pass",
+            f"Spare slots {sorted(fallback_channels)} catch stock "
+            "public messages on the wrong channel.")
+    else:
+        add("Fallback slots", "warn",
+            "No fallback slots. Stock public messages on a wrong "
+            "channel will not be picked up.")
+    if authorized_emergency_nodes:
+        add("Authorized emergency nodes", "pass",
+            f"{len(authorized_emergency_nodes)} node(s) can send "
+            "verified emergency warnings by radio.")
+    else:
+        add("Authorized emergency nodes", "warn",
+            "None set. Only HA-signed warnings verify; radio "
+            "EMERGENCY: messages stay unverified.")
+    add("Mesh relay", "pass",
+        "Every locked message relays back over the mesh. App and "
+        "integration connect over Meshtastic only; no app login, "
+        "no history over a network connection. Starlink/internet "
+        "is backup backhaul only for a dropped node segment.")
+    if signing_fingerprint:
+        add("Server signing key", "pass",
+            f"Present, fingerprint {signing_fingerprint}. Apps "
+            "verify every relay against it. If this fingerprint "
+            "changes, members must be re-provisioned.")
+    else:
+        add("Server signing key", "warn",
+            "Missing. Relays cannot be signed; restart the "
+            "integration so it generates one.")
+    add("Envelope counters", "pass",
+        "failed {failed_envelopes}, replay drops {replay_drops}, "
+        "unknown group {unknown_group}, stale epoch {stale_epoch}, "
+        "part sets dropped {part_sets_dropped}, expired "
+        "{part_sets_expired}.".format(
+            **{k: counters.get(k, 0) for k in (
+                "failed_envelopes", "replay_drops", "unknown_group",
+                "stale_epoch", "part_sets_dropped",
+                "part_sets_expired")}))
+    add("Radio setup (manual check)", "manual",
+        "Cannot be verified from here. On the gateway radio check "
+        "by hand: transport slot has the private channel name/key, "
+        "public slot is standard LongFast, node name is generic, "
+        "position precision is none on public/emergency, and "
+        "upstream Meshtastic entities are admin-only in HA.")
+    return checks

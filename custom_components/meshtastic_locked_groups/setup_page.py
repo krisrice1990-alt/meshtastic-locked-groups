@@ -1,9 +1,11 @@
 """Self-contained setup page.  No external assets, no CDN, no secrets.
 
-The page itself holds nothing: every action posts to the integration,
-which re-checks the logged-in user's role server-side.  Login is the
-Home Assistant login (same origin token); public forms (apply,
-forgot password/username) need no login and answer generically.
+Local management only, offline scope: no public forms, no app
+login, nothing here is an internet service.  The page itself holds
+nothing: every action posts to the integration, which re-checks
+the logged-in admin/head's role server-side.  Login is the Home
+Assistant login (same origin token).  Members are provisioned
+offline: bundle shown once here, pasted into the app, mesh only.
 """
 
 from __future__ import annotations
@@ -23,12 +25,13 @@ color:#eee;box-sizing:border-box}
 button{background:#2456a6;border:0;cursor:pointer}
 pre{white-space:pre-wrap;word-break:break-word;background:#000;padding:10px;
 border-radius:8px;max-height:320px;overflow:auto}
-.hp{position:absolute;left:-9999px}
 small{color:#aaa}
 </style></head><body><main>
 <h1>Locked Groups setup</h1>
-<p><small>Heads run their own group here. Workers get chats in the app.
-Nothing on this page works without the server checking your login.</small></p>
+<p><small>Local setup only. Heads run their own group here. Workers
+need no login: they paste their provisioning bundle into the app and
+messages travel over the Meshtastic mesh only, never the internet.
+Nothing on this page works without HA checking your login.</small></p>
 
 <section id="loginBox"><h2>Log in</h2>
 <p>Log in to Home Assistant first, then come back to this page.</p>
@@ -36,36 +39,12 @@ Nothing on this page works without the server checking your login.</small></p>
 <button onclick="loadMe()">I am logged in — load my setup</button>
 <pre id="meOut"></pre></section>
 
-<section><h2>Apply for a group</h2>
-<input id="org" placeholder="Organization / club / department">
-<input id="headName" placeholder="Head name">
-<input id="headEmail" placeholder="Head email">
-<input id="username" placeholder="Desired username">
-<input id="room" placeholder="First chat room name (optional)">
-<textarea id="proof" placeholder="Proof: official email or letter code"></textarea>
-<input class="hp" id="website" tabindex="-1" autocomplete="off">
-<button onclick="apply()">Send application</button>
-<pre id="applyOut"></pre></section>
-
-<section><h2>Forgot password / username</h2>
-<input id="recoverId" placeholder="Email or username">
-<button onclick="recover('password')">Email me a password reset link</button>
-<button onclick="recover('username')">Email me my username</button>
-<input id="resetToken" placeholder="Reset token from email">
-<input id="newPassword" type="password" placeholder="New password">
-<button onclick="resetPassword()">Set new password</button>
-<pre id="recoverOut"></pre></section>
-
 <section id="workBox" hidden><h2>My setup</h2>
 <div id="actions"></div>
 <pre id="workOut"></pre></section>
 </main>
 <script>
 const API='/api/meshtastic_locked_groups';
-let formToken='';
-function refreshFormToken(){fetch(API+'/form_token').then(r=>r.json())
-  .then(d=>formToken=d.token||'')}
-refreshFormToken();
 function token(){try{return JSON.parse(localStorage.getItem('hassTokens')).access_token}catch(e){return ''}}
 async function post(path,body,auth){
   const h={'Content-Type':'application/json'};
@@ -77,21 +56,6 @@ function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,
   c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function show(id,data){document.getElementById(id).textContent=
   typeof data==='string'?data:JSON.stringify(data,null,2)}
-async function apply(){
-  show('applyOut',await post('/apply',{org_name:org.value,head_name:headName.value,
-   head_email:headEmail.value,desired_username:username.value,room_name:room.value,
-   proof:proof.value,website:website.value,form_token:formToken}));
-  refreshFormToken();
-}
-async function recover(kind){
-  show('recoverOut',await post('/recover',{kind:kind,identifier:recoverId.value,
-   website:website.value,form_token:formToken}));
-  refreshFormToken();
-}
-async function resetPassword(){
-  show('recoverOut',await post('/reset_password',
-   {token:resetToken.value,new_password:newPassword.value}));
-}
 async function act(action,extra){
   show('workOut',await post('/action',Object.assign({action:action},extra||{}),true));
   loadMe(false);
@@ -118,52 +82,44 @@ async function loadMe(scroll=true){
       h+='<button onclick="deleteRoom(\\''+g.group_tag+'\\')">Delete room</button>';
     }
     if(g.kind==='private'){
-      h+='<button onclick="act(\\'private_claim\\',{group_tag:\\''+g.group_tag+'\\'})">Get my private chat bundle</button>';
       h+='<button onclick="endPrivate(\\''+g.group_tag+'\\')">End private chat</button>';
     }
   });
   if(me.is_admin){
     h+='<button onclick="createGroup()">Create group / body</button>';
-    h+='<button onclick="act(\\'applications\\')">Pending applications</button>';
-    h+='<button onclick="decideApp()">Approve / reject application</button>';
-    h+='<button onclick="act(\\'diagnostics\\')">Diagnostics</button>';
+    h+='<button onclick="setupCheck()">Setup check / diagnostics</button>';
     h+='<button onclick="act(\\'audit\\')">Audit log</button>';
   }
-  h+='<button onclick="setContact()">Set my username / email (username must match HA login; email needs verification)</button>';
-  h+='<button onclick="verifyEmail()">Enter email verification token</button>';
-  h+='<button onclick="act(\\'private_requests\\')">Private chat requests</button>';
-  h+='<button onclick="privateReq()">Request private chat</button>';
-  h+='<button onclick="privateRespond()">Accept / decline private request</button>';
-  h+='<button onclick="blockUser()">Block user</button>';
-  h+='<button onclick="act(\\'mfa_requests\\')">MFA reset requests</button>';
-  h+='<button onclick="mfaAction()">MFA reset: request / head confirm / admin approve</button>';
+  if(me.is_admin||(me.groups||[]).some(g=>g.my_role==='head')){
+    h+='<button onclick="createPrivate()">Create private chat (two people, bundles shown after)</button>';
+  }
   document.getElementById('actions').innerHTML=h;
 }
+async function setupCheck(){
+  const d=await post('/action',{action:'diagnostics'},true);
+  if(d.error){show('workOut',d);return}
+  const NL=String.fromCharCode(10);
+  let out='Setup check'+NL;
+  (d.setup_checks||[]).forEach(c=>{
+    out+='['+c.status.toUpperCase()+'] '+c.name+': '+c.detail+NL;});
+  out+=NL+'Counters: '+JSON.stringify(d.counters||{});
+  show('workOut',out);
+}
 function addMember(tag){const n=prompt('Member name');if(!n)return;
-  const u=prompt('Their Home Assistant user id (optional)')||'';
-  const e=prompt('Their email (optional)')||'';
-  act('add_member',{group_tag:tag,name:n,user_id:u,email:e});}
+  const u=prompt('Their Home Assistant user id (optional, head/deputy setup login link only)')||'';
+  act('add_member',{group_tag:tag,name:n,user_id:u});}
 function createRoom(tag){const n=prompt('Room name');if(n)
   act('create_room',{group_tag:tag,name:n});}
-function privateReq(){const n=prompt('Username or email');if(n)
-  act('private_request',{lookup:n});}
 function createGroup(){const n=prompt('Group / body name');if(n)
   act('create_group',{name:n});}
-function decideApp(){const id=prompt('Application id (from Pending applications)');
-  if(!id)return;const a=confirm('Approve this application? Cancel = reject');
-  const u=a?(prompt('Existing head HA user id (blank = create login)')||''):'';
-  act('decide_application',{application_id:id,approve:a,head_user_id:u});}
-function setContact(){const u=prompt('Username (must match your HA login)');if(u===null)return;
-  const e=prompt('Email (a verification token will be emailed)');if(e===null)return;
-  const d=prompt('Display name')||'';
-  act('set_my_contact',{username:u,email:e,display_name:d});}
-function verifyEmail(){const t=prompt('Verification token from email');if(t)
-  act('verify_email',{token:t});}
-function privateRespond(){const id=prompt('Request id (from Private chat requests)');
-  if(!id)return;const a=confirm('Accept? Cancel = decline');
-  act('private_respond',{request_id:id,accept:a});}
-function blockUser(){const n=prompt('Username or email to block');if(n)
-  act('block',{lookup:n});}
+function createPrivate(){
+  const a=prompt('First person name');if(!a)return;
+  const b=prompt('Second person name');if(!b)return;
+  const ua=prompt('First person HA user id (optional)')||'';
+  const ub=prompt('Second person HA user id (optional)')||'';
+  act('create_private',{name:'Private chat',members:[
+    {name:a,user_id:ua},{name:b,user_id:ub}]});
+  alert('Created. Then use Member action > bundle on the private chat to show each person their bundle once, offline.');}
 function endPrivate(tag){if(confirm('End this private chat for both sides?'))
   act('end_private',{group_tag:tag});}
 function renameGroup(tag){const n=prompt('New name');if(n)
@@ -172,23 +128,17 @@ function deleteRoom(tag){if(confirm('Delete this room? Members are revoked.'))
   act('delete_room',{group_tag:tag});}
 function memberAction(tag,role){const id=prompt('Member id number');if(!id)return;
   // Offer only what the server allows this role: deputies remove
-  // workers and claim their own bundle; role/reset/reissue are
+  // workers and claim their own bundle; role/reissue are
   // head/admin only, so deputies are not offered dead buttons.
   const opts=(role==='deputy')?'remove (workers only), bundle (your own only)'
-    :'remove, role, bundle, or reset';
+    :'remove, role, or bundle';
   const a=prompt('Type: '+opts);if(!a)return;
   if(a==='remove')act('remove_member',{group_tag:tag,member_id:Number(id)});
   else if(a==='bundle'){
     const re=(role!=='deputy')&&confirm('Reissue if already shown? Cancel = first show only');
     act('provision',{group_tag:tag,member_id:Number(id),reissue:re});}
-  else if(a==='reset'&&role!=='deputy')act('reset_worker_password',{group_tag:tag,member_id:Number(id)});
   else if(a==='role'&&role!=='deputy'){const r=prompt('Role: head, deputy, or worker');
     if(r)act('set_role',{group_tag:tag,member_id:Number(id),role:r});}
   else alert('Unknown or not allowed for your role');}
-function mfaAction(){const stage=prompt('Type: request, head_confirm, or admin_approve');
-  if(!stage)return;
-  if(stage==='request')act('mfa_reset',{stage:'request'});
-  else{const id=prompt('MFA request id (from MFA reset requests)');
-    if(id)act('mfa_reset',{stage:stage,request_id:id});}}
 </script></body></html>
 """

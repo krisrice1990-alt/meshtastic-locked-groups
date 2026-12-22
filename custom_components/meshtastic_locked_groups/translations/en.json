@@ -18,11 +18,7 @@
           "history_size": "Messages kept per history",
           "public_channel": "Public channel slot",
           "transport_channel": "Private transport channel slot",
-          "fallback_channels": "Public fallback channel slots (comma-separated)",
-          "notify_service": "Email notify service (e.g. notify.smtp, for password reset)",
-          "public_base_url": "Public setup page base URL (optional, for reset links)",
-          "trust_proxy": "Trust X-Forwarded-For (only behind a trusted proxy/tunnel that is the sole path in; off = ignore it)",
-          "always_relay": "Always relay locked chat over the mesh (off = relay only when a member has not checked in from the app recently)"
+          "fallback_channels": "Public fallback channel slots (comma-separated)"
         },
         "description": "Channel numbers are the gateway radio's own slots (0-7). Public and emergency are both public, so they can share one slot; emergency warnings carry an EMERGENCY: prefix and are sorted into the emergency block. The transport channel must be a private channel with its own key; every locked group travels on it as app-locked envelopes.",
         "title": "Meshtastic Locked Groups",
@@ -48,11 +44,7 @@
           "history_size": "Messages kept per history",
           "public_channel": "Public channel slot",
           "transport_channel": "Private transport channel slot",
-          "fallback_channels": "Public fallback channel slots (comma-separated)",
-          "notify_service": "Email notify service (e.g. notify.smtp, for password reset)",
-          "public_base_url": "Public setup page base URL (optional, for reset links)",
-          "trust_proxy": "Trust X-Forwarded-For (only behind a trusted proxy/tunnel that is the sole path in; off = ignore it)",
-          "always_relay": "Always relay locked chat over the mesh (off = relay only when a member has not checked in from the app recently)"
+          "fallback_channels": "Public fallback channel slots (comma-separated)"
         },
         "title": "Meshtastic Locked Groups",
         "data_description": {
@@ -75,16 +67,10 @@
           "name": "Member node number (optional)"
         },
         "user_id": {
-          "name": "Home Assistant user id (optional)"
+          "name": "Home Assistant user id (optional, head/deputy setup-page login link only)"
         },
         "role": {
           "name": "Role"
-        },
-        "email": {
-          "name": "Email (optional, for recovery/private chat)"
-        },
-        "username": {
-          "name": "Username (optional, for recovery/private chat)"
         }
       },
       "name": "Add group member"

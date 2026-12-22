@@ -1,14 +1,26 @@
-# MLG1 wire protocol
+# MLG2 wire protocol
 
 The contract between the phone app and this integration. Both sides must
-implement this exactly. Test vectors come from `tests/test_protocol.py`.
+implement this exactly. Test vectors come from `tests/test_protocol.py`,
+`tests/test_mlg2.py`, and the app's `LockedChecks.java` (vectors generated
+by this integration's `protocol.py`).
+
+MLG2 replaces MLG1 before live use. Old MLG1 envelopes and bundles do not
+work: after upgrading, every member must be re-provisioned with a fresh
+bundle (it carries the server public key, below).
+
+The phone app is Meshtastic-network only. Locked sending is mesh uplink
+only and locked receiving is the signed mesh downlink; internet is never
+a message path. (Internet/Starlink is only a fallback backhaul between
+node segments and Home Assistant when a mesh link drops — a later step,
+not part of this protocol, and never used by the phone app.)
 
 ## Envelope
 
-A locked message is one Meshtastic text message, at most 200 bytes:
+A locked part is one Meshtastic text message, at most 200 bytes:
 
 ```
-MLG1:<base85(binary envelope)>
+MLG2:<base85(binary envelope)>
 ```
 
 Base85 is the Python `base64.b85encode` alphabet (RFC 1924 style, no
@@ -16,7 +28,7 @@ padding). Binary envelope:
 
 | Bytes | Field |
 |---|---|
-| 0 | version = 1 |
+| 0 | version = 2 |
 | 1 | kind: 1 = uplink, 2 = downlink, 3 = key update |
 | 2-5 | group tag (4 random bytes, identifies the chat block) |
 | 6-7 | member id, big-endian (0 = Home Assistant itself) |
@@ -24,82 +36,106 @@ padding). Binary envelope:
 | 10-13 | counter, big-endian |
 | 14-25 | nonce (12 random bytes) |
 | 26- | ChaCha20-Poly1305 ciphertext + 16-byte tag |
+| last 64 | downlinks only: Ed25519 signature by Home Assistant |
 
-The 14 header bytes are the AEAD associated data, so the tag, member,
-epoch, and counter cannot be altered without failing authentication.
+The 14 header bytes are the AEAD associated data. The downlink signature
+covers `mlg2/downlink` + header + nonce + ciphertext.
 
 Overhead is 42 binary bytes, so one envelope carries at most
-**114 bytes of plaintext**. Downlink plaintext spends 6 of those on
-sender member id (2 bytes) + unix timestamp (4 bytes), leaving
-**108 bytes of message text**. Counts are bytes, not characters.
+**114 bytes of plaintext**.
+
+## Splitting
+
+Whole locked chat messages cap at **304 bytes** (bytes, not characters),
+split into at most **8 parts**:
+
+- Uplink part plaintext: message id (4) + part index (1) + part count
+  (1) + chunk of up to **108 bytes**.
+- Downlink part plaintext: sender member id (2) + unix timestamp (4) +
+  message id (4) + part index (1) + part count (1) + chunk of up to
+  **38 bytes** (114 − 64 signature − 12 meta). 8 × 38 = 304 is what
+  caps the whole message in both directions.
+
+Parts may arrive out of order; identical duplicates are ignored. A
+conflicting part, a part-count change, or an over-cap total drops the
+whole set — a partial message is never stored or shown. Incomplete sets
+expire after **10 minutes** and reassembly memory is bounded (64 sets).
 
 ## Keys
 
 Each group has a 32-byte group key and an epoch number. Each member has
-a 32-byte member secret. Both are generated in Home Assistant and handed
-to the member app in the provisioning bundle, in person / by QR. Keys
-never travel in a message, except a rotated group key inside a
-key-update envelope locked to one member (below).
+a 32-byte member secret. Home Assistant also has an Ed25519 signing
+keypair, generated once and kept only in HA storage; the public key
+rides in every provisioning bundle — the only place it is handed out. If the HA signing key ever changes, members must be
+re-provisioned — diagnostics/setup check show its fingerprint so a
+change is visible. The private key is never in bundles, diagnostics,
+logs, or the setup page.
 
 Derived keys use HKDF-SHA256, output 32 bytes:
 
 - **Uplink key** (app -> Home Assistant): IKM = member secret,
   salt = group key,
-  info = `mlg1/uplink/` + group_tag + member_id(2) + epoch(2).
-  Only that member's app and Home Assistant can derive it. A message
-  that opens proves the sender holds that member credential. Other
-  group members cannot open uplinks, so nobody can impersonate another
-  member to Home Assistant or read their uplink copy.
+  info = `mlg2/uplink/` + group_tag + member_id(2) + epoch(2).
+  Only that member's app and Home Assistant can derive it, so an uplink
+  that opens proves the sender holds that member credential.
 - **Downlink key** (Home Assistant -> group): IKM = group key, no salt,
-  info = `mlg1/downlink/` + group_tag + epoch(2).
-  Every member app can open downlinks. The sender member id inside is
-  Home Assistant's verified statement from the uplink it relayed.
+  info = `mlg2/downlink/` + group_tag + epoch(2). Every member can open
+  downlinks — which is exactly why the signature matters: the group key
+  alone would let any member forge a relay naming someone else. Apps
+  verify the Ed25519 signature against the bundle's server public key
+  first and drop unsigned/forged relays (counter + plain notice).
 - **Key-update key**: IKM = member secret, no salt,
-  info = `mlg1/key-update/` + group_tag + member_id(2) + new_epoch(2).
+  info = `mlg2/key-update/` + group_tag + member_id(2) + new_epoch(2).
   Plaintext is the new 32-byte group key.
 
 ## Flow
 
-1. App seals the message as an uplink on the private transport channel,
-   counter increasing per message, persisted across app restarts.
-2. Home Assistant opens it, checks the member is not revoked, the epoch
-   is current, and the counter is not a replay (duplicates and ancient
-   counters rejected; out-of-order within a window accepted, because
-   mesh delivery reorders).
-3. Home Assistant stores it in that group's sealed history and relays
-   it as a downlink on the transport channel — unless every member
-   other than the sender has checked in fresh from the app
-   (`check_in` action, "I'm here" only, every 2 min, fresh 5 min,
-   server clock), in which case they read it off Home Assistant and
-   no downlink is sent. Unknown/stale/radio-only members always get
-   the relay. Key updates are never presence-gated.
-4. Member apps open the downlink and file it in that group's chat
-   block. Repeated downlinks are dropped by counter; server history
-   is a separate view. Apps ignore uplinks and other groups' envelopes. Apps must
-   track downlink and key-update counters per group and reject repeats
-   and old-epoch envelopes, the same replay rule Home Assistant applies
-   to uplinks, and persist those counters across restarts.
+1. App splits and seals the message as uplink parts on the private
+   transport channel, counters increasing per part, persisted across
+   app restarts.
+2. Home Assistant opens each part, checks the member is not revoked,
+   the epoch is current, and the counter is not a replay.
+3. When the set completes, Home Assistant stores the whole message once
+   in that group's sealed history and **always relays it back over the
+   mesh** as signed downlink parts. The double crossing is the design:
+   there is no presence check-in and no internet message path.
+4. Member apps verify each part's signature, reassemble, and file the
+   whole message once. Repeated parts are dropped by counter.
+   Old-epoch envelopes are rejected; a member who missed a rotation
+   gets a plain notice to ask for a re-send or re-provisioning.
 
-## Rotation and removal
+## Signed emergency warnings
+
+HA emergency warnings on the public channel are signed with the same
+key: `EMERGENCY: <text> [sig:<80 base85 chars>]`, signature over
+`mlg2/emergency\0` + text. The signature costs 87 wire bytes, so
+warning text caps at **102 bytes** in one 200-byte text; plain
+emergency splitting is not supported. Apps mark a warning **Verified**
+only on a valid signature;
+anything else is **Unverified**. The authorized-node path is unchanged:
+a warning from an authorized node with a valid packet signature also
+verifies, and a verified fallback rebroadcast is signed by HA.
+
+## Rotation, removal, history
 
 Rotating generates a new group key, bumps the epoch, and sends one
 key-update envelope per remaining member. A revoked member gets no
-update: their group key is dead, and their member secret no longer
-opens uplinks because the epoch and HKDF salt changed. A lost device is
-handled the same way: revoke that member, rotate, re-provision the
-person as a new member on the new device.
-
-Old-epoch envelopes are rejected. A member who was offline during a
-rotation misses the key update and needs re-provisioning or a re-sent
-update; the app should say so plainly instead of failing silent.
+update and no new epoch key. Home Assistant keeps **every epoch key**
+sealed in its storage, so group history stays readable across any
+number of rotations (old saves with only the previous epoch migrate).
+Nobody reads stored history over a network connection — there is
+no history surface; the signed mesh downlink is the only receive
+path, new members included. Epoch keys themselves are
+never sent to members.
 
 ## Provisioning bundle
 
-JSON returned once by the `add_member` service to the admin:
+JSON returned once when a member is provisioned:
 
 ```json
 {
-  "format": "mlg1-provisioning",
+  "format": "mlg2-provisioning",
+  "server_public_key": "base64, 32 bytes (public, not a secret)",
   "group_tag": "hex, 8 chars",
   "group_name": "...",
   "epoch": 1,

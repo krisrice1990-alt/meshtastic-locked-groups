@@ -21,17 +21,13 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import selector
 
 from .const import (
-    CONF_ALWAYS_RELAY,
     CONF_AUTHORIZED_EMERGENCY_NODES,
     CONF_EMERGENCY_CHANNEL,
     CONF_FALLBACK_CHANNELS,
     CONF_GATEWAY_NODE_ID,
     CONF_HISTORY_SIZE,
-    CONF_NOTIFY_SERVICE,
-    CONF_PUBLIC_BASE_URL,
     CONF_PUBLIC_CHANNEL,
     CONF_TRANSPORT_CHANNEL,
-    CONF_TRUST_PROXY,
     DEFAULT_EMERGENCY_CHANNEL,
     DEFAULT_FALLBACK_CHANNELS,
     DEFAULT_HISTORY_SIZE,
@@ -85,22 +81,6 @@ def _schema(defaults: dict[str, Any]) -> vol.Schema:
                 )
             },
         ): selector.TextSelector(),
-        vol.Optional(
-            CONF_NOTIFY_SERVICE,
-            description={"suggested_value": defaults.get(CONF_NOTIFY_SERVICE)},
-        ): selector.TextSelector(),
-        vol.Optional(
-            CONF_PUBLIC_BASE_URL,
-            description={"suggested_value": defaults.get(CONF_PUBLIC_BASE_URL)},
-        ): selector.TextSelector(),
-        vol.Optional(
-            CONF_ALWAYS_RELAY,
-            default=bool(defaults.get(CONF_ALWAYS_RELAY, False)),
-        ): selector.BooleanSelector(),
-        vol.Optional(
-            CONF_TRUST_PROXY,
-            default=bool(defaults.get(CONF_TRUST_PROXY, False)),
-        ): selector.BooleanSelector(),
         vol.Required(
             CONF_HISTORY_SIZE,
             default=defaults.get(CONF_HISTORY_SIZE, DEFAULT_HISTORY_SIZE),
@@ -146,11 +126,6 @@ def _validate(user_input: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str
         CONF_AUTHORIZED_EMERGENCY_NODES: nodes,
         CONF_HISTORY_SIZE: int(user_input[CONF_HISTORY_SIZE]),
     }
-    for key in (CONF_NOTIFY_SERVICE, CONF_PUBLIC_BASE_URL):
-        if user_input.get(key):
-            data[key] = str(user_input[key]).strip()
-    data[CONF_TRUST_PROXY] = bool(user_input.get(CONF_TRUST_PROXY, False))
-    data[CONF_ALWAYS_RELAY] = bool(user_input.get(CONF_ALWAYS_RELAY, False))
     if user_input.get(CONF_GATEWAY_NODE_ID) is not None:
         data[CONF_GATEWAY_NODE_ID] = int(user_input[CONF_GATEWAY_NODE_ID])
     return data, errors

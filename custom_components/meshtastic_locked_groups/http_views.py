@@ -1,11 +1,11 @@
-"""HTTP views: setup page + public forms + authenticated actions.
+"""HTTP views: local setup page + authenticated actions only.
 
-Public endpoints (apply / recover / reset) are rate-limited, carry the
-offline bot check, and answer generically so they never confirm
-whether an account exists.  The action endpoint requires the Home
-Assistant login and re-checks roles server-side on every call.  When
-the tunnel exposes this integration, only these paths should pass;
-Home Assistant's own screens stay unreachable from outside.
+Offline scope: no public endpoints, no apply/recover/reset forms,
+nothing for the phone app to connect to.  The setup page shell
+holds no data or secrets; the action endpoint requires the Home
+Assistant login and re-checks roles server-side on every call.
+This is a local management surface for admin/head, not an internet
+service: do not expose it through a tunnel.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 
-from . import access as access_mod
 from .const import DOMAIN
 from .dispatch import async_dispatch
 from .setup_page import SETUP_HTML
@@ -32,14 +31,7 @@ def _manager(hass: HomeAssistant):
     return next(iter(managers.values()), None)
 
 
-def _source(request: web.Request, trust_proxy: bool = False) -> str:
-    # X-Forwarded-For is spoofable by anyone who can reach HA
-    # directly; trust it only when the admin configured a trusted
-    # proxy/tunnel as the sole path in (trust_proxy option).
-    if trust_proxy:
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
+def _source(request: web.Request) -> str:
     return request.remote or ""
 
 
@@ -75,65 +67,6 @@ class SetupPageView(HomeAssistantView):
                                          "style-src 'unsafe-inline'"})
 
 
-class FormTokenView(HomeAssistantView):
-    url = f"/api/{DOMAIN}/form_token"
-    name = f"api:{DOMAIN}:form_token"
-    requires_auth = False
-
-    async def get(self, request: web.Request) -> web.Response:
-        manager = _manager(request.app["hass"])
-        if manager is None:
-            return _reply({"error": "not loaded"}, 503)
-        return _reply({"token": manager.access.issue_form_token()})
-
-
-class PublicFormView(HomeAssistantView):
-    """apply / recover / reset_password, distinguished by path."""
-
-    url = f"/api/{DOMAIN}/apply"
-    extra_urls = [f"/api/{DOMAIN}/recover", f"/api/{DOMAIN}/reset_password"]
-    name = f"api:{DOMAIN}:public_form"
-    requires_auth = False
-
-    async def post(self, request: web.Request) -> web.Response:
-        manager = _manager(request.app["hass"])
-        if manager is None:
-            return _reply({"error": "not loaded"}, 503)
-        source = _source(request, bool(getattr(manager, "trust_proxy", False)))
-        data = await _json_body(request)
-        path = request.path.rsplit("/", 1)[-1]
-        if not manager.limiter.allow(f"public:{path}:{source}", 5, 3600):
-            return _reply({"message": access_mod.GENERIC_RECOVERY}, 429)
-        if path in ("apply", "recover") and not manager.access.check_form_token(
-                str(data.get("form_token", "")), str(data.get("website", ""))):
-            generic = (access_mod.GENERIC_APPLICATION if path == "apply"
-                       else access_mod.GENERIC_RECOVERY)
-            return _reply({"message": generic})
-        try:
-            if path == "apply":
-                message = await manager.async_submit_application(data, source)
-                return _reply({"message": message})
-            if path == "recover":
-                identifier = str(data.get("identifier", ""))
-                if not manager.limiter.allow(
-                        f"recover:{access_mod.normalize_lookup(identifier)}",
-                        3, 3600):
-                    return _reply({"message": access_mod.GENERIC_RECOVERY})
-                if data.get("kind") == "username":
-                    message = await manager.async_request_username(
-                        identifier, source)
-                else:
-                    message = await manager.async_request_password_reset(
-                        identifier, source)
-                return _reply({"message": message})
-            result = await manager.async_reset_password(
-                str(data.get("token", "")), str(data.get("new_password", "")),
-                source)
-            return _reply(result)
-        except HomeAssistantError as err:
-            return _reply({"error": str(err)}, 400)
-
-
 class ActionView(HomeAssistantView):
     url = f"/api/{DOMAIN}/action"
     name = f"api:{DOMAIN}:action"
@@ -151,7 +84,7 @@ class ActionView(HomeAssistantView):
             result = await async_dispatch(
                 manager, user.id, bool(user.is_admin),
                 str(data.get("action", "")), data,
-                _source(request, bool(getattr(manager, "trust_proxy", False))))
+                _source(request))
         except Unauthorized:
             return _reply({"error": "unauthorized"}, 403)
         except HomeAssistantError as err:
@@ -163,6 +96,5 @@ def async_register_http_views(hass: HomeAssistant, manager) -> None:
     if hass.data.get(_REGISTERED):
         return  # views survive reload; they look the manager up per call
     hass.data[_REGISTERED] = True
-    for view in (SetupPageView(), FormTokenView(), PublicFormView(),
-                 ActionView()):
+    for view in (SetupPageView(), ActionView()):
         hass.http.register_view(view)

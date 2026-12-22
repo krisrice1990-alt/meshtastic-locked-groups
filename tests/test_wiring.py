@@ -23,8 +23,8 @@ def _source(name):
 
 
 def test_config_flow_schema_markers_take_no_stray_positionals():
-    # v0.3.0 had vol.Required(CONF_HISTORY_SIZE, CONF_NOTIFY_SERVICE,
-    # CONF_PUBLIC_BASE_URL, default=...) which raises TypeError the
+    # v0.3.0 had vol.Required(CONF_HISTORY_SIZE, <other conf>,
+    # default=...) which raises TypeError the
     # moment the config flow builds its schema.
     tree = ast.parse(_source("config_flow.py"))
     for node in ast.walk(tree):
@@ -34,29 +34,43 @@ def test_config_flow_schema_markers_take_no_stray_positionals():
             assert len(node.args) <= 2, ast.dump(node)
 
 
-def test_dispatch_exposes_every_role_action():
+
+def test_dispatch_exposes_offline_role_actions_only():
     dispatch = _source("dispatch.py")
-    for action in ("create_group", "reset_worker_password", "mfa_requests",
-                   "private_requests", "decide_application", "audit"):
-        assert f'action == "{action}"' in dispatch
-    assert "private_requests_for(actor)" in dispatch
+    for action in ("me", "create_group", "create_room", "rename",
+                   "delete_room", "add_member", "remove_member",
+                   "set_role", "rotate", "provision", "diagnostics",
+                   "audit", "create_private", "end_private"):
+        assert f'action == "{action}"' in dispatch, action
+    for gone in ("set_my_contact", "verify_email", "applications",
+                 "decide_application", "mfa_requests", "mfa_reset",
+                 "private_request", "private_requests",
+                 "private_respond", "private_claim", "block",
+                 "reset_worker_password"):
+        assert f'action == "{gone}"' not in dispatch, gone
+
 
 
 def test_relay_does_not_store_history_twice():
     init = _source("__init__.py")
     assert "store_history=False" in init
-    # Rate limit runs before the account lookup, so a limit error
-    # cannot confirm an account exists.
-    body = init.split("async def async_private_request")[1]
-    assert body.index("limiter.allow") < body.index("find_account")
+    # Sealed HA history store stays; no read surface for it.
+    assert "_async_append_history" in init
+    assert "def history(" not in init
+
 
 
 def test_setup_page_wires_admin_head_and_private_actions():
-    for action in ("create_group", "decide_application", "set_my_contact",
-                   "private_respond", "block", "end_private", "mfa_reset",
-                   "mfa_requests", "remove_member", "set_role", "provision",
-                   "reset_worker_password", "rename", "delete_room", "audit"):
+    for action in ("create_group", "create_private", "end_private",
+                   "remove_member", "set_role", "provision",
+                   "rename", "delete_room", "audit", "diagnostics"):
         assert action in SETUP_HTML, action
+    for gone in ("decide_application", "set_my_contact",
+                 "private_respond", "private_request", "private_claim",
+                 "mfa_reset", "mfa_requests", "reset_worker_password",
+                 "verify_email", "/apply\"", "/recover\"",
+                 "/reset_password\"", "form_token"):
+        assert gone not in SETUP_HTML, gone
     # Group/member names are escaped before innerHTML (stored XSS via
     # a group name would otherwise run in an admin's browser).
     assert "esc(g.name)" in SETUP_HTML and "esc(m.name)" in SETUP_HTML
@@ -67,7 +81,8 @@ def test_setup_page_wires_admin_head_and_private_actions():
     assert "deputy" not in create_room_block
 
 
-def test_provision_and_contact_guards_wired():
+
+def test_provision_guards_wired():
     dispatch = _source("dispatch.py")
     init = _source("__init__.py")
     # Provision goes through the shown-once manager gate, with reissue.
@@ -78,42 +93,33 @@ def test_provision_and_contact_guards_wired():
     # Deputy removes workers only; deputy add_member gets no bundle.
     assert 'actor_role == "deputy" and member.role != "worker"' in init
     assert "bundle not shown to deputy" in dispatch
-    # Contact verification actions exist and are manager-enforced.
-    assert 'action == "verify_email"' in dispatch
-    assert "async_set_my_contact" in dispatch
-    assert "username must match your Home Assistant login" in init
-    assert "verify_email_token" in init
+    # No contact/email surface at all.
+    assert "async_set_my_contact" not in init
+    assert "verify_email" not in init
 
 
-def test_emergency_and_proxy_and_token_order_wired():
+
+def test_emergency_wired_no_public_endpoints():
     init = _source("__init__.py")
     http = _source("http_views.py")
-    config = _source("config_flow.py")
     # Verified flag reaches the rebroadcast; helper marks unverified.
     assert 'bool(record.get("verified"))' in init
     assert "fallback_rebroadcast(kind, text, name, verified)" in init
-    # X-Forwarded-For only when trust_proxy configured.
-    assert "trust_proxy" in http and "CONF_TRUST_PROXY" in config
-    assert 'request.headers.get("X-Forwarded-For"' in http
-    # Reset token consumed after password set succeeds.
-    body = init.split("async def async_reset_password")[1]
-    assert body.index("peek_token") < body.index("async_ha_set_password")
-    assert body.index("async_ha_set_password") < body.index("consume_token")
-    # Application approval creates login before the group.
-    body = init.split("async def async_decide_application")[1]
-    assert body.index("async_ha_create_login") < body.index(
-        "async_create_group")
-    assert "application_blocked" in init
-    # MFA two-person guards.
-    assert "actor == req.user_id" in init
-    assert "head_confirmed_by == actor" in init
+    # No public forms, no proxy trust, no token endpoints.
+    for gone in ("PublicFormView", "FormTokenView", "trust_proxy",
+                 "X-Forwarded-For", "/apply\"", "/recover\"",
+                 "/reset_password\"", "form_token"):
+        assert gone not in http, gone
+    assert "requires_auth = True" in http  # action endpoint
+    assert "SetupPageView(), ActionView()" in http
+
 
 
 def test_setup_page_deputy_buttons_narrowed():
     assert "memberAction(" in SETUP_HTML and "g.my_role" in SETUP_HTML
     assert "role==='deputy'" in SETUP_HTML
-    assert "verify_email" in SETUP_HTML
-    assert "refreshFormToken" in SETUP_HTML
+    assert "createPrivate" in SETUP_HTML
+
 
 
 def _segment(source, start, end=None):
@@ -121,27 +127,18 @@ def _segment(source, start, end=None):
     return body.split(end, 1)[0] if end else body
 
 
-def test_head_contact_takeover_chains_closed():
+def test_no_account_contact_machinery_left():
     init = _source("__init__.py")
-    # Head/deputy add-member contact uses the verification helper,
-    # never the old admin-or-head trusted flag.
-    assert "add_member_contact_verification" in init
-    assert "trusted = is_admin or" not in init
-    assert "username_verified=trusted" not in init
-    # Password-set aims only at the credential username for that
-    # exact user_id, never the registry username.
-    body = _segment(init, "async def async_ha_set_password",
-                    "async def async_ha_disable_mfa")
-    assert "async_ha_username(user_id)" in body
-    assert "account.username" not in body
-    assert "accounts.get" not in body
-    # Application approval is main-admin only and its username
-    # verifies only on HA-login match.
-    body = _segment(init, "async def _async_decide_application_locked",
-                    "# -- account recovery")
-    assert "if not is_admin:" in body
-    assert "add_member_contact_verification" in body
-    assert "username_verified=True" not in body
+    for gone in ("add_member_contact_verification", "account_conflict",
+                 "upsert_account", "async_ha_create_login",
+                 "async_ha_set_password", "async_ha_disable_mfa",
+                 "async_send_email", "find_account",
+                 "async_decide_application", "async_submit_application"):
+        assert gone not in init, gone
+    # add_member takes no email/username contact at all.
+    body = _segment(init, "async def async_add_member",
+                    "async def async_provision_bundle")
+    assert "email" not in body and "username" not in body
 
 
 def test_bundle_claim_saved_after_claim_every_path():
@@ -167,22 +164,22 @@ def test_bundle_claim_saved_after_claim_every_path():
                     "async def revoke_member_service")
     assert body.index("claim_bundle") < body.index(
         "async_save_state()", body.index("claim_bundle"))
-    body = _segment(init, "async def async_private_respond",
-                    "async def async_private_claim_bundle")
-    assert body.index("claim_bundle") < body.index(
-        "async_save_state()", body.index("claim_bundle"))
+    # create_private returns no bundle; provisioning is the
+    # shown-once provision path above, offline.
+    body = _segment(init, "async def async_create_private",
+                    "async def async_end_private")
+    assert "claim_bundle" not in body
+    assert "exactly two members" in body
 
 
-def test_deputy_cannot_add_self_and_contact_lock():
+
+def test_deputy_cannot_add_self():
     init = _source("__init__.py")
     body = _segment(init, "async def _async_add_member_locked",
                     "async def async_provision_bundle")
     assert 'actor_role == "deputy"' in body
     assert "user_id == actor" in body
     assert "raise Unauthorized" in body
-    # Contact registration serialized across add-member, application
-    # approval, self-contact and email verification.
-    assert init.count("async with self._contact_lock") >= 4
 
 
 def test_verified_emergency_name_bound_to_node():
@@ -193,36 +190,47 @@ def test_verified_emergency_name_bound_to_node():
     assert body.index("authorized node") < body.index("from_long_name")
 
 
-def test_presence_check_in_and_relay_wiring():
-    dispatch = _source("dispatch.py")
+
+def test_no_internet_surface_relay_always_mesh_only():
+    # Kris hard scope: offline, app<->integration over Meshtastic
+    # only, no internet, Starlink backup backhaul only.  No
+    # websocket module, no presence, no history read, no login.
+    assert not (_pkg_dir / "websocket_api.py").exists()
+    for name in ("__init__.py", "dispatch.py", "access.py",
+                 "const.py", "config_flow.py", "http_views.py",
+                 "setup_page.py", "models.py"):
+        source = _source(name)
+        for gone in ("check_in", "PresenceTracker", "always_relay",
+                     "relay_needed", "websocket_api",
+                     "async_register_websocket", "my_groups",
+                     "loadHistory", "notify_service",
+                     "public_base_url", "trust_proxy"):
+            assert gone not in source, (name, gone)
     init = _source("__init__.py")
-    assert 'action == "check_in"' in dispatch
-    assert "async_check_in(actor, source)" in dispatch
-    # Chat relay is presence-gated in the one send path both the
-    # mesh-uplink relay and the websocket send go through.
+    assert "def history(" not in init
     body = _segment(init, "async def async_send_group_text",
                     "async def async_send_plain")
-    assert "self.relay_needed(group, sender_member_id)" in body
-    assert "relay_skipped_presence" in body
-    # Control paths never ask presence: rotation always sends,
-    # public/emergency always send.
-    rotate = _segment(init, "async def async_rotate_group",
-                      "# -- receiving")
-    assert "relay_needed" not in rotate
-    plain = _segment(init, "async def async_send_plain",
-                     "async def async_rotate_group")
-    assert "relay_needed" not in plain
-    # Presence is memory-only and never in member-facing payloads.
-    assert "self.presence = access_mod.PresenceTracker" in init
+    assert "seal_downlink_parts" in body
+    assert "signing_private_key" in body
+    diag = _segment(init, "def diagnostics", "# -- sending")
+    assert "signing_private" not in diag
+    assert "signing_key_fingerprint" in diag
+    assert "setup_checks" in diag
     me = _segment(init, "def me_payload", "def diagnostics")
-    assert "presence" not in me and "last_seen" not in me
-    # Check-in reply carries timing only, no other user's presence;
-    # diagnostics expose a count, not identities.
-    check = _segment(init, "async def async_check_in",
-                     "def relay_needed")
-    assert "interval_seconds" in check and "fresh_seconds" in check
-    assert "self.audit" not in check
-    assert '"presence_fresh": self.presence.fresh_count()' in init
-    # Always-relay config option wired through flow + manager.
-    assert "CONF_ALWAYS_RELAY" in _source("config_flow.py")
-    assert "self.always_relay" in init
+    assert "signing_private" not in me
+    assert "account" not in me
+    assert "server_public_key" in me
+    assert "signing_private" not in SETUP_HTML
+    assert "setupCheck" in SETUP_HTML
+    manifest = _source("manifest.json")
+    assert "websocket_api" not in manifest
+    # Every bundle claim passes the server public key.
+    for name in ("__init__.py", "dispatch.py"):
+        source = _source(name)
+        pos = 0
+        while True:
+            idx = source.find(".claim_bundle(", pos)
+            if idx < 0:
+                break
+            assert "server_public_key" in source[idx:idx + 300], name
+            pos = idx + 1

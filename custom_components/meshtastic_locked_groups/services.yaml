@@ -34,15 +34,6 @@ add_member:
             - head
             - deputy
             - worker
-    email:
-      required: false
-      selector:
-        text: {}
-    username:
-      required: false
-      selector:
-        text: {}
-
 revoke_member:
   fields:
     group_tag:
