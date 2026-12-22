@@ -151,3 +151,21 @@ suspend_body:
       required: true
       selector:
         text: {}
+
+admin_break_glass_join:
+  fields:
+    group_tag:
+      required: true
+      selector:
+        text: {}
+    reason:
+      required: true
+      selector:
+        text: {}
+
+admin_break_glass_leave:
+  fields:
+    group_tag:
+      required: true
+      selector:
+        text: {}

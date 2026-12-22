@@ -58,7 +58,7 @@ DOWNLINK_META_BYTES = 12
 # Uplink plaintext carries part meta before the chunk.
 PART_META_BYTES = 6
 SIGNATURE_BYTES = 64  # Ed25519, appended after downlink ciphertext
-MAX_PARTS = 8
+MAX_PARTS = 16
 PART_TIMEOUT_SECONDS = 600  # incomplete part sets expire after 10 min
 MAX_PART_SETS = 64  # bounded reassembly memory per assembler
 
@@ -156,7 +156,7 @@ def max_message_bytes() -> int:
     """Largest whole locked chat message, either direction.
 
     The signed downlink chunk is the tight side (38 bytes), so
-    8 parts x 38 = 304 bytes caps the whole message everywhere:
+    16 parts x 38 = 608 bytes caps the whole message everywhere:
     app uplink, server send, and relay all use the same limit.
     """
     return MAX_PARTS * max_downlink_chunk_bytes()
@@ -589,3 +589,72 @@ def open_history_record(*, group_key: bytes, group_tag: bytes, epoch: int,
         return ChaCha20Poly1305(key).decrypt(raw[:NONCE_BYTES], raw[NONCE_BYTES:], group_tag)
     except InvalidTag as err:
         raise ProtocolError("history record failed authentication") from err
+
+
+# -- Public Access control channel (MPA1) ---------------------------
+# Account/control payloads are sealed to HA's X25519 key with an
+# ephemeral app keypair; HA replies sealed to the ephemeral key and
+# signed with the Ed25519 signing key.  The app pins the signing
+# key on first hello (trust on first use) and refuses a change.
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
+
+
+def new_x25519_keypair() -> tuple[bytes, bytes]:
+    key = X25519PrivateKey.generate()
+    private = key.private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+        serialization.NoEncryption())
+    public = key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return private, public
+
+
+def x25519_public_key(private_key: bytes) -> bytes:
+    return X25519PrivateKey.from_private_bytes(private_key).public_key(
+    ).public_bytes(serialization.Encoding.Raw,
+                   serialization.PublicFormat.Raw)
+
+
+def x25519_shared(private_key: bytes, public_key: bytes) -> bytes:
+    if len(public_key) != 32:
+        raise ProtocolError("bad X25519 public key")
+    try:
+        shared = X25519PrivateKey.from_private_bytes(
+            private_key).exchange(
+                X25519PublicKey.from_public_bytes(public_key))
+    except ValueError as err:
+        raise ProtocolError("bad X25519 public key") from err
+    if shared == bytes(32):
+        raise ProtocolError("bad X25519 public key")
+    return shared
+
+
+def control_key(shared: bytes, info: bytes) -> bytes:
+    return _derive_key(shared, info=b"mpa1/" + info)
+
+
+def seal_control(key: bytes, plaintext: bytes) -> bytes:
+    nonce = os.urandom(NONCE_BYTES)
+    return nonce + ChaCha20Poly1305(key).encrypt(
+        nonce, plaintext, b"MPA1")
+
+
+def open_control(key: bytes, sealed: bytes) -> bytes:
+    if len(sealed) < NONCE_BYTES + _TAG_BYTES:
+        raise ProtocolError("control payload too short")
+    try:
+        return ChaCha20Poly1305(key).decrypt(
+            sealed[:NONCE_BYTES], sealed[NONCE_BYTES:], b"MPA1")
+    except InvalidTag as err:
+        raise ProtocolError("control payload failed authentication") from err
+
+
+def seal_with_secret(secret: bytes, info: bytes, plaintext: bytes) -> bytes:
+    return seal_control(control_key(secret, info), plaintext)
+
+
+def open_with_secret(secret: bytes, info: bytes, sealed: bytes) -> bytes:
+    return open_control(control_key(secret, info), sealed)

@@ -28,7 +28,7 @@ direct message: `to.node` is the destination node number.
 1. **Unlock app-locked messages in HA, right chat block** — built.
    Uplink envelopes open only with the member credential; sorted by
    group tag into that group's history; relayed locked to the group.
-2. **Lock each department's group inside HA** — built for the HA
+2. **Lock each group inside HA** — built for the HA
    surface: no entities, admin-only services + local setup page, event carries
    ids only, history sealed per group. Home Assistant admin/backup
    access still reads everything; that is inherent to HA holding keys.
@@ -40,7 +40,7 @@ direct message: `to.node` is the destination node number.
    radio-side, they just show Unverified.
 4. **Hide locked channels from the public in HA** — built here (no
    entities/panel for non-admins). Upstream's own entities and Mesh
-   Chat must be kept admin-only or off, and department nodes not
+   Chat must be kept admin-only or off, and member nodes not
    selected upstream; that is gateway setup, documented in README.
 5. **Prove who sent a locked message** — built. Per-member uplink key;
    impersonation needs that member's secret. Shared/lost device proves
@@ -58,8 +58,7 @@ direct message: `to.node` is the destination node number.
    sealed in HA storage so history survives any number of rotations.
 8. **More than 6 locked groups on one gateway** — built. Locked
    groups ride private transport slots assigned per body by the
-   top admin only: several bodies/groups share one slot (Fire +
-   Rescue + Ambulance all on Channel 2), another set uses another
+   top admin only: several bodies/groups share one slot (all on Channel 2), another set uses another
    slot, bodies move between slots without losing chats/members/
    keys/history. Public chat + emergency warnings share one public
    channel (sorted by EMERGENCY: prefix). Distinct channels are
@@ -71,7 +70,7 @@ direct message: `to.node` is the destination node number.
    and internet is never a message path.
 9. **Hide node names and positions from the public** — setup, not
    code. Position precision none on public/emergency, generic node
-   names, department nodes unselected upstream. A node broadcasting
+   names, member nodes unselected upstream. A node broadcasting
    position/name on the public channel is visible to anyone in range;
    no HA integration can undo that.
 
@@ -99,8 +98,8 @@ direct message: `to.node` is the destination node number.
   loses its mesh connection to the other line — then that segment
   reconnects back through Starlink to Home Assistant. The phone app
   never uses internet. No MQTT/backhaul code in this build.
-- **Splitting (v0.4.0)**: whole locked messages cap at 304 bytes in
-  up to 8 parts (signed downlink chunk 38 bytes is the tight side).
+- **Splitting (v0.4.0)**: whole locked messages cap at 608 bytes in
+  up to 16 parts (signed downlink chunk 38 bytes is the tight side).
   Out-of-order/duplicate parts handled; conflicting parts drop the
   whole set; incomplete sets expire in 10 minutes, bounded memory.
 - **Setup checker (v0.4.0)**: diagnostics + setup page show a plain
@@ -110,7 +109,7 @@ direct message: `to.node` is the destination node number.
   checks, never faked as passes.
 - **Text envelopes, not a custom portnum**: upstream send is text-only,
   so locked traffic rides as text on the transport channel. Base85
-  keeps the size cost down (304-byte whole messages, split).
+  keeps the size cost down (608-byte whole messages, split).
 - **Single gateway config**: one entry, one gateway node number,
   public/emergency slot (shared by default) plus transport slot. Multi-gateway (same groups heard/sent through
   several gateways, per-gateway channel maps) is a later step; packet
@@ -118,18 +117,20 @@ direct message: `to.node` is the destination node number.
 
 ## Roles and access (offline scope)
 
-- Model: a body (club/department) holds rooms; every room is its
+- Model: a body holds rooms; every room is its
   own locked Group with its own key/tag sharing one `body_id`.
   Head authority is scoped to the body, deputy is a reduced head,
   worker is chats only, HA admin is over everything. Role checks
   run server-side in one dispatcher behind the local setup page
   HTTP action endpoint (HA login required). There is no
-  websocket API, no public endpoint, and no app login.
+  websocket API and no public endpoint. Public Access accounts
+  log in over the mesh only (see Public Access below).
 - Setup page: integration-served, self-contained HTML, HA login
   token same-origin, no secrets in the page, local management
-  only — never tunnel-exposed. Accounts/groups are created by
-  admin/head here, offline. No applications, no recovery, no
-  email, no contacts.
+  only — never tunnel-exposed. Locked groups are created by
+  admin/head here, offline; Public Access accounts are made by
+  people in the app over the mesh and only listed/managed here.
+  No applications, no email.
 - Provisioning: bundle shown once on the setup page, handed over
   in person / by QR, pasted into the app. That is the member's
   whole credential; workers need no HA login.
@@ -170,3 +171,27 @@ window is filed/relayed once only. Unverified emergency
 stays an unverified claim on its slot. Admin toggle
 `plain_channel_relay`, default on. Gateway must have the
 channel loaded in a slot to hear it.
+
+## Public Access (v0.5.0)
+
+Two sections, exact labels: **Public Access** and the locked
+section (small label: **Private organizations**). Public Access
+accounts are made by people themselves in the app and log in over
+the mesh: MPA1 control frames on the transport slot, payloads
+sealed to HA's X25519 key with an ephemeral phone keypair, replies
+sealed back and Ed25519-signed (signing key pinned on first
+hello). Password never travels/stored; PBKDF2 verifier + account
+secret are stored by HA. Add-by-username requests
+(accept/decline/block/report), private 1-1 chats and group chats
+(creator invites/removes with key rotation, members leave) are
+locked Groups (kind public_private/public_group) on the MLG2
+relay; chat keys are delivered sealed under each account secret.
+Public + emergency channels live under the Public Access sign-in
+in the app. Setup page Public Access section is admin-only for
+account disable/delete/reset-login; no passwords, no content.
+Caps: accounts, pending requests/invites, groups created, group
+members, signup rate per node, login lockout. Locked/private
+whole-message cap 608 bytes / 16 parts; public 200, emergency
+102 unchanged.
+
+Admin break-glass: silent generic management of Public Access chats is refused. An admin may join one only through the dedicated logged action/service with a reason members see; the key rotates before joining (future messages only), a system notice is relayed to the chat, and leaving rotates again.

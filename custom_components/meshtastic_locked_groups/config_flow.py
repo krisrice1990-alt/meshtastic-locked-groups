@@ -1,7 +1,7 @@
 """Config flow: pick the gateway and its channel slots.
 
 Locked groups are assigned per body to a private transport slot:
-several groups share one slot, another set (fire/rescue/ambulance)
+several groups share one slot, another set
 uses another.  Allowed transport slots are listed here; default
 is slot 1 only until the admin adds more.
 

@@ -46,14 +46,14 @@ Overhead is 42 binary bytes, so one envelope carries at most
 
 ## Splitting
 
-Whole locked chat messages cap at **304 bytes** (bytes, not characters),
-split into at most **8 parts**:
+Whole locked chat messages cap at **608 bytes** (bytes, not characters),
+split into at most **16 parts**:
 
 - Uplink part plaintext: message id (4) + part index (1) + part count
   (1) + chunk of up to **108 bytes**.
 - Downlink part plaintext: sender member id (2) + unix timestamp (4) +
   message id (4) + part index (1) + part count (1) + chunk of up to
-  **38 bytes** (114 − 64 signature − 12 meta). 8 × 38 = 304 is what
+  **38 bytes** (114 − 64 signature − 12 meta). 16 × 38 = 608 is what
   caps the whole message in both directions.
 
 Parts may arrive out of order; identical duplicates are ignored. A
@@ -195,3 +195,27 @@ window is filed/relayed once only. Unverified emergency
 stays an unverified claim on its slot. Admin toggle
 `plain_channel_relay`, default on. Gateway must have the
 channel loaded in a slot to hear it.
+
+## Public Access (v0.5.0)
+
+Two sections, exact labels: **Public Access** and the locked
+section (small label: **Private organizations**). Public Access
+accounts are made by people themselves in the app and log in over
+the mesh: MPA1 control frames on the transport slot, payloads
+sealed to HA's X25519 key with an ephemeral phone keypair, replies
+sealed back and Ed25519-signed (signing key pinned on first
+hello). Password never travels/stored; PBKDF2 verifier + account
+secret are stored by HA. Add-by-username requests
+(accept/decline/block/report), private 1-1 chats and group chats
+(creator invites/removes with key rotation, members leave) are
+locked Groups (kind public_private/public_group) on the MLG2
+relay; chat keys are delivered sealed under each account secret.
+Public + emergency channels live under the Public Access sign-in
+in the app. Setup page Public Access section is admin-only for
+account disable/delete/reset-login; no passwords, no content.
+Caps: accounts, pending requests/invites, groups created, group
+members, signup rate per node, login lockout. Locked/private
+whole-message cap 608 bytes / 16 parts; public 200, emergency
+102 unchanged.
+
+Admin break-glass: silent generic management of Public Access chats is refused. An admin may join one only through the dedicated logged action/service with a reason members see; the key rotates before joining (future messages only), a system notice is relayed to the chat, and leaving rotates again.

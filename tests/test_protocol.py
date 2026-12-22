@@ -85,40 +85,40 @@ def test_downlink_roundtrip():
 
 def test_max_lengths():
     # Envelope plaintext 114; signed downlink chunk 38 after the
-    # 64-byte signature + 12-byte meta; whole message cap 8x38=304.
+    # 64-byte signature + 12-byte meta; whole message cap 16x38=608.
     assert protocol.max_plaintext_bytes() == 114
     assert protocol.max_downlink_chunk_bytes() == 38
     assert protocol.max_uplink_chunk_bytes() == 108
-    assert protocol.max_message_bytes() == 304
+    assert protocol.max_message_bytes() == 608
     group = create_group("Club")
     member = group.add_member("Member One")
     private, _public = protocol.new_signing_keypair()
     parts = protocol.seal_uplink_parts(
         group_key=group.group_key, member_secret=member.secret,
         group_tag=group.tag, member_id=member.member_id, epoch=group.epoch,
-        first_counter=1, message_id=1, text="x" * 304,
+        first_counter=1, message_id=1, text="x" * 608,
     )
-    assert len(parts) == 3  # uplink chunks are 108 bytes
+    assert len(parts) == 6  # uplink chunks are 108 bytes
     assert all(len(part.encode()) <= 200 for part in parts)
     with pytest.raises(protocol.ProtocolError):
         protocol.seal_uplink_parts(
             group_key=group.group_key, member_secret=member.secret,
             group_tag=group.tag, member_id=member.member_id,
             epoch=group.epoch, first_counter=10, message_id=2,
-            text="x" * 305,
+            text="x" * 609,
         )
     down = protocol.seal_downlink_parts(
         group_key=group.group_key, group_tag=group.tag, epoch=group.epoch,
         first_counter=1, sender_member_id=1, timestamp=1,
-        message_id=3, text="x" * 304, signing_private_key=private,
+        message_id=3, text="x" * 608, signing_private_key=private,
     )
-    assert len(down) == 8
+    assert len(down) == 16
     assert all(len(part.encode()) == 200 for part in down)
     with pytest.raises(protocol.ProtocolError):
         protocol.seal_downlink_parts(
             group_key=group.group_key, group_tag=group.tag,
             epoch=group.epoch, first_counter=20, sender_member_id=1,
-            timestamp=1, message_id=4, text="x" * 305,
+            timestamp=1, message_id=4, text="x" * 609,
             signing_private_key=private,
         )
 

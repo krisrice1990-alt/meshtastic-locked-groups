@@ -239,3 +239,15 @@ def test_plain_dm_never_filed_or_rebroadcast_broadcast_still_routes():
             ["7", "7", "7"]
         assert m.counters["plain_dm_drops"] == 3
     _run(go())
+
+
+def test_plain_emoji_filed_and_relayed_as_shortcode():
+    async def go():
+        m = _manager()
+        await m.async_handle_upstream_event(
+            _event("hi 😀 :heart: \\:fire: :unknown:", 7, 41))
+        rec = m._history["channel_7"][-1]
+        assert rec["text"] == "hi :smile: :heart: \\:fire: :unknown:"
+        wire = m.hass.services.calls[-1][2]["text"]
+        assert "Sam: hi :smile: :heart:" in wire
+    _run(go())

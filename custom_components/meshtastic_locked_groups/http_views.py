@@ -24,6 +24,7 @@ from .setup_page import SETUP_HTML
 
 _LOGGER = logging.getLogger(__name__)
 _REGISTERED = f"{DOMAIN}_http_registered"
+MAX_BODY_BYTES = 65536
 
 
 def _manager(hass: HomeAssistant):
@@ -35,9 +36,19 @@ def _source(request: web.Request) -> str:
     return request.remote or ""
 
 
-async def _json_body(request: web.Request) -> dict:
+async def _json_body(request: web.Request) -> dict | None:
+    """Read at most MAX_BODY_BYTES actually off the wire.
+
+    Content-Length alone is not a cap: chunked bodies carry none,
+    so stream and stop at the limit instead of request.json()
+    buffering whatever arrives.  None = too large."""
+    body = bytearray()
+    async for chunk in request.content.iter_chunked(8192):
+        body.extend(chunk)
+        if len(body) > MAX_BODY_BYTES:
+            return None
     try:
-        data = await request.json()
+        data = json.loads(bytes(body) or b"{}")
     except (ValueError, json.JSONDecodeError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -48,6 +59,9 @@ def _reply(data: dict, status: int = 200) -> web.Response:
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "default-src 'none'; "
+                                   "frame-ancestors 'none'",
     })
 
 
@@ -61,10 +75,16 @@ class SetupPageView(HomeAssistantView):
                             headers={"Cache-Control": "no-store",
                                      "X-Content-Type-Options": "nosniff",
                                      "Referrer-Policy": "no-referrer",
+                                     "X-Frame-Options": "DENY",
                                      "Content-Security-Policy":
                                          "default-src 'self'; "
                                          "script-src 'unsafe-inline'; "
-                                         "style-src 'unsafe-inline'"})
+                                         "style-src 'unsafe-inline'; "
+                                         "img-src 'self' data:; "
+                                         "object-src 'none'; "
+                                         "base-uri 'none'; "
+                                         "form-action 'self'; "
+                                         "frame-ancestors 'none'"})
 
 
 class ActionView(HomeAssistantView):
@@ -79,7 +99,11 @@ class ActionView(HomeAssistantView):
         user = request.get("hass_user")
         if user is None:
             return _reply({"error": "unauthorized"}, 401)
+        if (request.content_length or 0) > MAX_BODY_BYTES:
+            return _reply({"error": "request too large"}, 413)
         data = await _json_body(request)
+        if data is None:
+            return _reply({"error": "request too large"}, 413)
         try:
             result = await async_dispatch(
                 manager, user.id, bool(user.is_admin),

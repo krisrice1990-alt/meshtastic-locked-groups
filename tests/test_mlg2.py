@@ -89,7 +89,7 @@ def test_part_assembler_out_of_order_duplicate_conflict_expire():
                    now=1001) is None
     assert asm.dropped_sets == 2
     # Over-cap part count dropped.
-    assert asm.add("z", part_index=0, part_count=9, chunk=b"a",
+    assert asm.add("z", part_index=0, part_count=17, chunk=b"a",
                    now=1000) is None
     assert asm.dropped_sets == 3
     # Incomplete set expires after timeout.
@@ -103,7 +103,7 @@ def test_part_assembler_out_of_order_duplicate_conflict_expire():
 def test_long_uplink_reassembles_whole():
     group = create_group("Rescue")
     member = group.add_member("One")
-    text = "Bridge report. " * 20  # 300 bytes
+    text = "Bridge report. " * 40  # 600 bytes
     parts = protocol.seal_uplink_parts(
         group_key=group.group_key, member_secret=member.secret,
         group_tag=group.tag, member_id=member.member_id,

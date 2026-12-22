@@ -1,11 +1,31 @@
 # Meshtastic Locked Groups
 
-Private Home Assistant integration. A locked department/group messaging
+Private Home Assistant integration. A locked group messaging
 layer on top of the upstream
 [meshtastic/home-assistant](https://github.com/meshtastic/home-assistant)
 integration. Not a fork: upstream owns the radio, this owns the locking.
 
+Privacy, chat rules, admin access, and honest limits: [POLICY.md](POLICY.md) — same words in the app and on the setup web page.
+
 ## The design
+
+Two sections, exact labels: **Public Access** and the locked
+section (small label: **Private organizations**).
+
+- **Public Access:** everybody makes their own account in the app
+  (username + password) and logs in over the mesh. Tell someone
+  your username, they add you, you accept/decline/block, then
+  private 1-1 chat. Start group chats and invite usernames;
+  creator can add/remove (removal rotates the lock), members can
+  leave. Public channel and emergency channel live under this
+  sign-in. The setup page has a Public Access section beside the
+  locked section: admin sees accounts (username/created/status/
+  counts, public/emergency channel status) and can disable,
+  delete, or reset a login — never passwords, never message
+  content.
+- **Locked section:** existing bodies, admin approval + channel,
+  provisioning bundles, unchanged.
+
 
 - **The public channel is the standard public channel:** gateway slot 0
   stays on the default LongFast name and key, no custom name, no custom
@@ -33,12 +53,11 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
 - The public sees one plain channel carrying both **public chat** and
   **emergency warnings**, sorted into separate blocks by an
   `EMERGENCY:` prefix. Nothing else.
-- Each department/group (Public Works, Rescue, snowmobile club, ...)
-  has its own locked chat. The public cannot read it or join it.
-- Public chat needs no login and no app of ours. Locked groups are
-  reached through our app over the Meshtastic mesh only: **no app
-  login, no internet, no history reading over a network
-  connection.** The app and this integration connect to each other
+- Each locked group has its own locked chat. The public cannot read it or join it.
+- Public chat needs no login and no app of ours. Public Access
+  and locked groups are reached through our app over the
+  Meshtastic mesh only: **no internet, no history reading over a
+  network connection.** The app and this integration connect to each other
   over Meshtastic, full stop. Home Assistant is the brain in the
   middle: the gateway radio
   holds the keys, Home Assistant sorts each incoming message into that
@@ -55,8 +74,7 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   double crossing is the design. Internet/Starlink is only a
   fallback backhaul for a node segment that loses its mesh link to
   the other line (later step, not built); the app never uses it.
-- **Channel assignment is per body.** Fire, Rescue and Ambulance
-  each log in on the local setup page, set up their own body/chats,
+- **Channel assignment is per body.** Each body logs in on the local setup page, set up their own body/chats,
   and are locked out from each other. Only the top administrator
   running the node assigns a body to a channel — heads/deputies
   cannot change channel assignment at all, and see their channel
@@ -68,8 +86,8 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   **After a body moves channel, re-provision its members** (fresh
   bundle showing the new channel) **and load that channel name/key
   into that slot on their nodes**, or they will not hear it.
-- **Approval before live.** When Fire/Rescue/Ambulance sign in and
-  submit their body, it is created but **not live**: the head can
+- **Approval before live.** When a body signs in and
+  submits, it is created but **not live**: the head can
   set up chats and members, but no locked message is stored or
   relayed, no provisioning bundle is issued, and no key update is
   sent. The top admin sees a plain pending queue on the setup
@@ -99,14 +117,15 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
 
 Offline scope, plain: this is an offline communications system.
 The app and the integration connect over Meshtastic only. There
-is no app login, no account, no application form, no email, no
-password recovery, no private-chat lookup/request, and no locked
-history reading over any network connection. Internet/Starlink
+is no application form, no email, and no locked history reading
+over any network connection. Public Access accounts (above) are
+made in the app and log in over the mesh only; locked-section
+members use bundles. Internet/Starlink
 is backup backhaul only, for a node segment that drops off the
 mesh to reconnect to Home Assistant (later step, not built).
 
 - **Roles:** Home Assistant admins are over everything. Each body
-  (club/department) has heads who run only their own body: create
+  has heads who run only their own body: create
   rooms, add/remove members, rotate locks, rename, hand out a
   member's provisioning bundle. A bundle is shown **once**;
   showing it again needs an explicit head/admin reissue and is
@@ -170,7 +189,7 @@ mesh to reconnect to Home Assistant (later step, not built).
 
 ## Limits, stated plain
 
-- Locked messages cap at **304 bytes** whole, split into up to 8
+- Locked messages cap at **608 bytes** whole, split into up to 8
   parts (signed downlink parts carry 38 bytes each). Over that the
   app/server refuse plainly. Emergency warnings signed by HA cap at
   102 bytes of warning text; plain emergency splitting is not built.
@@ -196,7 +215,7 @@ mesh to reconnect to Home Assistant (later step, not built).
 - Emergency is listen-only for the public only as far as Home Assistant
   controls it: Home Assistant sends warnings only through the admin
   service and marks incoming emergency messages verified only from
-  an authorized department node number **with a valid packet
+  an authorized node number **with a valid packet
   signature**, and a verified plain relay is labelled by
   the authorized node number that was checked, not by the claimed
   node name. An unverified emergency-labelled message is relayed
@@ -210,7 +229,7 @@ mesh to reconnect to Home Assistant (later step, not built).
   hide what a node broadcasts on the public channel, or what the
   upstream integration shows Home Assistant users. Set position
   precision to none on public/emergency channels, keep node names
-  generic, do not select department nodes in the upstream integration,
+  generic, do not select member nodes in the upstream integration,
   and keep upstream Mesh Chat admin-only or off.
 - A group member holds the group key, but every relay part is
   Ed25519-signed by Home Assistant and the app drops unsigned/forged
@@ -220,17 +239,17 @@ mesh to reconnect to Home Assistant (later step, not built).
 - Heads/deputies who use the setup page need a Home Assistant
   login (created by the admin in Settings > People and linked by
   user id when the member is added). That login is local
-  management only; workers and the phone app never log in.
+  management only; workers never log in; Public Access accounts log in over the mesh only.
   Keep the setup page on the LAN/VPN, never tunnel-exposed.
-- Not government-certified. This is strong everyday locking
+- Not certified. This is strong everyday locking
   (ChaCha20-Poly1305, per-member credentials, replay rejection), not a
   certified system.
 
 ## Status
 
 v0.4.0: MLG2 signed relay (HA Ed25519 signature on every downlink
-part; member-forged relays dropped), long-message splitting (304
-bytes, up to 8 parts, both directions), sealed history across any
+part; member-forged relays dropped), long-message splitting (608
+bytes, up to 16 parts, both directions), sealed history across any
 number of rotations, signed HA emergency warnings, and a plain
 setup checker in diagnostics/setup page (radio-side items listed
 as manual checks, never faked). Offline scope applied in full:
@@ -269,7 +288,7 @@ Assistant or radios; that live test is the verdict.
      back on the same slot. A slot with no channel loaded hears
      nothing.
    Note the gateway's node number, and the node numbers of any
-   department nodes allowed to send verified emergency warnings.
+   member nodes allowed to send verified emergency warnings.
 2. Copy `custom_components/meshtastic_locked_groups` into the Home
    Assistant `custom_components` folder and restart.
 3. Settings > Devices & services > Add integration >
@@ -283,3 +302,26 @@ Assistant or radios; that live test is the verdict.
    the `create_group` service), add the head member, and hand them
    their provisioning bundle in person / by QR. It is shown once;
    a head/admin reissue is the only way to show it again.
+
+v0.5.0: two sign-ins. Public Access (own account in the app over
+the mesh, add by username with accept/decline/block/report,
+private 1-1 and group chats on the MLG2 relay, public + emergency
+under that sign-in, admin account list/disable/delete/reset-login
+on the setup page with no passwords or content) beside the locked
+section (small label: Private organizations), unchanged.
+Locked/private whole-message cap raised to 608 bytes in up to 16
+parts both directions; public 200 and emergency 102 unchanged.
+Account security, plainly: password never travels or is stored —
+a PBKDF2 verifier travels sealed to HA's X25519 key and HA stores
+that verifier plus the app-generated account secret; login on a
+new phone works with username + password, recovery code shown at
+signup sets a new password, no email/internet reset. First hello
+pins HA's signing key (trust on first use); a changed key is
+refused. Chat keys are delivered sealed under each account's
+secret; HA holds group keys and sealed history as with locked
+groups, but no admin surface shows Public Access message content.
+Not live-proven on HA/radios/phone.
+
+Emoji shortcodes: wire and history carry the short form (:smile: :laugh: :heart: :thumbsup: :fire: :snow: and the rest of the set, same map as the app in `emoji_shortcodes.py`); screens expand them, unknown codes stay text, \:smile: is literal. Self-delete: a Public Access account holder can delete their own account from the app (proof-gated `delete_account` op; chats revoke+rotate, requests/invites/contacts cleaned). Admin break-glass: silent generic management of Public Access chats is refused. An admin may join one only through the dedicated logged action/service with a reason members see; the key rotates before joining (future messages only), a system notice is relayed to the chat, and leaving rotates again.
+
+Support: https://paypal.me/ricearoni420

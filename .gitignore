@@ -2,5 +2,16 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
+# Secrets — never commit
 *.keystore
+*.jks
+*.p12
+*.pem
+*.key
+signing.properties
 .env
+.env.*
+credentials*
+*secret*
+build/
+*.apk

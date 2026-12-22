@@ -1,6 +1,6 @@
 """Meshtastic Locked Groups.
 
-A locked department/group messaging layer on top of the upstream
+A locked group messaging layer on top of the upstream
 meshtastic/home-assistant integration.  Upstream owns the radio: it hears
 channels, fires ``meshtastic_api_text_message`` events, and sends through
 ``meshtastic.send_text``.  This integration owns the locking: it opens
@@ -8,8 +8,11 @@ app-locked uplinks, sorts each message into its group's locked history,
 and relays it back out locked to that group only.
 
 Offline, Meshtastic only: the phone app and this integration connect
-to each other over the mesh, never over the internet.  There is no
-app login, no history reading over a network connection, and no
+to each other over the mesh, never over the internet.  Two
+sections: Public Access (everybody makes their own account in the
+app and logs in over the mesh) and the locked section (small
+label: Private organizations), provisioned offline by bundle.
+There is no history reading over a network connection and no
 public form.  Members are provisioned offline with a bundle shown
 once on the local setup page (Home Assistant login, admin/head) and
 pasted into the app.  The sealed history store in HA is the record;
@@ -24,8 +27,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import logging
+import os
 import time
 from typing import Any
 
@@ -37,7 +43,9 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.storage import Store
 
 from . import access as access_mod
+from . import emoji_shortcodes as emoji_mod
 from . import protocol
+from . import public_access as public_mod
 from .const import (
     CONF_AUTHORIZED_EMERGENCY_NODES,
     CONF_EMERGENCY_CHANNEL,
@@ -139,6 +147,8 @@ class LockedGroupsManager:
         self._history_stores: dict[str, Store] = {}
         self._history: dict[str, list[dict[str, Any]]] = {}
         self.access = access_mod.AccessState()
+        self.public = public_mod.PublicState()
+        self._control_parts: dict[str, dict] = {}
         self.counters = {"failed_envelopes": 0, "replay_drops": 0,
                          "unknown_group": 0, "stale_epoch": 0,
                          "plain_fallback_relays": 0, "locked_accepted": 0,
@@ -148,12 +158,16 @@ class LockedGroupsManager:
                          "not_live_drops": 0, "plain_relays": 0,
                          "plain_dedupe_drops": 0,
                          "plain_rate_drops": 0,
-                         "plain_own_drops": 0, "plain_dm_drops": 0}
+                         "plain_own_drops": 0, "plain_dm_drops": 0,
+                         "public_control_drops": 0,
+                         "public_blocked_drops": 0}
         # HA signing key: private seed only in HA storage, never in
         # bundles/diagnostics/logs/setup page.  Public key goes in
         # bundles + me payload so apps verify every relay.
         self._signing_private_key: bytes | None = None
         self._signing_public_key: bytes | None = None
+        self._x_private_key: bytes | None = None
+        self._x_public_key: bytes | None = None
         self._uplink_parts = protocol.PartAssembler()
         self._gateway_seen = False
         self._seen_packet_ids: set[tuple[int, int]] = set()
@@ -171,6 +185,19 @@ class LockedGroupsManager:
             group = Group.from_dict(group_data)
             self.groups[group.tag] = group
         self.access = access_mod.AccessState.from_dict(state.get("access", {}))
+        self.public = public_mod.PublicState.from_dict(state.get("public_access"))
+        saved_x = state.get("x25519_private_key")
+        if saved_x:
+            try:
+                self._x_private_key = base64.b64decode(saved_x)
+                self._x_public_key = protocol.x25519_public_key(
+                    self._x_private_key)
+            except Exception:
+                self._x_private_key = None
+                self._x_public_key = None
+        if self._x_private_key is None:
+            (self._x_private_key,
+             self._x_public_key) = protocol.new_x25519_keypair()
         self.counters.update(state.get("counters", {}))
         self.counters.pop("fallback_rebroadcasts", None)  # renamed plain_fallback_relays
         saved_key = state.get("signing_private_key")
@@ -198,6 +225,10 @@ class LockedGroupsManager:
         await self._state_store.async_save({
             "groups": [g.to_dict() for g in self.groups.values()],
             "access": self.access.to_dict(),
+            "public_access": self.public.to_dict(),
+            "x25519_private_key": (
+                base64.b64encode(self._x_private_key).decode("ascii")
+                if self._x_private_key else None),
             "counters": self.counters,
             "signing_private_key": (
                 base64.b64encode(self._signing_private_key).decode("ascii")
@@ -278,6 +309,8 @@ class LockedGroupsManager:
         queue = []
         seen = set()
         for group in self.groups.values():
+            if group.kind.startswith("public_"):
+                continue
             body_id = group.body_id or group.tag_hex
             if body_id in seen or group.approval_status != "pending":
                 continue
@@ -308,6 +341,7 @@ class LockedGroupsManager:
         its channel in the same step; only then is it live."""
         if not is_admin:
             raise Unauthorized
+        self._require_restricted_body(body_id)
         if slot is None:
             raise HomeAssistantError(
                 "choose a channel to approve this body")
@@ -338,6 +372,7 @@ class LockedGroupsManager:
         members are deleted.  Audit entry stays, no content."""
         if not is_admin:
             raise Unauthorized
+        self._require_restricted_body(body_id)
         rooms = self.body_groups(body_id)
         if not rooms:
             raise HomeAssistantError("unknown body")
@@ -362,6 +397,7 @@ class LockedGroupsManager:
         approve_body (choosing its channel again)."""
         if not is_admin:
             raise Unauthorized
+        self._require_restricted_body(body_id)
         rooms = self.body_groups(body_id)
         if not rooms:
             raise HomeAssistantError("unknown body")
@@ -474,6 +510,7 @@ class LockedGroupsManager:
         another body, and cannot change any channel assignment."""
         if not is_admin:
             raise Unauthorized
+        self._require_restricted_body(body_id)
         slot = self._validate_channel_slot(slot)
         rooms = [g for g in self.groups.values()
                  if (g.body_id or g.tag_hex) == body_id
@@ -502,6 +539,7 @@ class LockedGroupsManager:
         set_body_channel so a body never splits across slots)."""
         if not is_admin:
             raise Unauthorized
+        self._require_restricted_group(group)
         if group.kind == "group" and group.body_id and \
                 group.body_id != group.tag_hex:
             raise HomeAssistantError(
@@ -531,8 +569,7 @@ class LockedGroupsManager:
                                 member_name: str = "",
                                 is_admin: bool = False,
                                 channel_slot: Any = None) -> Group:
-        """A logged-in head sets up their own body (Fire/Rescue/
-        Ambulance): they become its head, locked out from every
+        """A logged-in head sets up their own body: they become its head, locked out from every
         other body, and can set up chats/members — but the body
         is PENDING, not live, until the top admin approves it
         and chooses its channel.  An admin-created body is
@@ -540,8 +577,8 @@ class LockedGroupsManager:
         if not actor:
             raise Unauthorized
         clean = name.strip() or "Body"
-        # Duplicate body names are refused so a second "Fire
-        # Department" cannot impersonate the real one in the
+        # Duplicate body names are refused so a second body with the
+        # same name cannot impersonate the real one in the
         # approval queue.
         existing = {(g.body_name or g.name).strip().lower()
                     for g in self.groups.values()
@@ -598,7 +635,8 @@ class LockedGroupsManager:
     def groups_for_user(self, user_id: str | None) -> list[Group]:
         return [
             g for g in self.groups.values()
-            if self.member_for_user(g, user_id) is not None
+            if not g.kind.startswith("public_")
+            and self.member_for_user(g, user_id) is not None
         ]
 
     # -- roles / audit ------------------------------------------------------
@@ -615,6 +653,8 @@ class LockedGroupsManager:
             return None
         best = None
         for group in self.groups.values():
+            if group.kind.startswith("public_"):
+                continue
             if (group.body_id or group.tag_hex) != body_id or group.ended:
                 continue
             member = self.member_for_user(group, user_id)
@@ -646,11 +686,26 @@ class LockedGroupsManager:
         if not self.can(user_id, is_admin, action, group):
             raise Unauthorized
 
+    @staticmethod
+    def _require_restricted_group(group: Group) -> None:
+        """Generic locked management must never touch Public Access
+        chats.  Their members/keys are account-controlled only; an
+        admin inserting themselves would read future messages."""
+        if group.kind.startswith("public_"):
+            raise Unauthorized
+
+    def _require_restricted_body(self, body_id: str) -> None:
+        if any(g.kind.startswith("public_")
+               and (g.body_id or g.tag_hex) == body_id
+               for g in self.groups.values()):
+            raise Unauthorized
+
     async def async_add_member(self, group: Group, name: str, *,
                                node_id: int | None = None,
                                user_id: str | None = None,
                                role: str = "worker",
                                actor: str = "", is_admin: bool = False):
+        self._require_restricted_group(group)
         async with self._add_member_lock:
             return await self._async_add_member_locked(
                 group, name, node_id=node_id, user_id=user_id, role=role,
@@ -662,6 +717,7 @@ class LockedGroupsManager:
                                        role: str = "worker",
                                        actor: str = "",
                                        is_admin: bool = False):
+        self._require_restricted_group(group)
         if group.approval_status == "suspended" and not is_admin:
             raise HomeAssistantError(
                 "this body is suspended by the admin; members "
@@ -696,6 +752,7 @@ class LockedGroupsManager:
         cannot reissue.  Nobody gets another member's secret by
         asking twice.
         """
+        self._require_restricted_group(group)  # account-only keys
         member = group.members.get(member_id)
         if member is None or member.revoked:
             raise HomeAssistantError("unknown member_id")
@@ -723,6 +780,7 @@ class LockedGroupsManager:
 
     async def async_create_room(self, actor: str, is_admin: bool,
                                 base: Group, name: str) -> Group:
+        self._require_restricted_group(base)
         self._require(actor, is_admin, "create_room", base)
         room = create_group(name, body_id=base.body_id or base.tag_hex,
                             body_name=base.body_name or base.name,
@@ -746,6 +804,7 @@ class LockedGroupsManager:
 
     async def async_remove_member(self, actor: str, is_admin: bool,
                                   group: Group, member_id: int) -> dict:
+        self._require_restricted_group(group)
         self._require(actor, is_admin, "remove_member", group)
         if group.approval_status == "suspended" and not is_admin:
             raise HomeAssistantError(
@@ -777,6 +836,7 @@ class LockedGroupsManager:
 
     async def async_set_role(self, actor: str, is_admin: bool, group: Group,
                              member_id: int, role: str) -> dict:
+        self._require_restricted_group(group)
         self._require(actor, is_admin, "set_role", group)
         if role not in access_mod.ROLES:
             raise HomeAssistantError("unknown role")
@@ -793,6 +853,57 @@ class LockedGroupsManager:
                    body_id=group.body_id or group.tag_hex, detail=role)
         await self.async_save_state()
         return {"member_id": member_id, "role": role}
+
+    async def async_rename_group(self, actor: str, is_admin: bool,
+                                 group: Group, name: str,
+                                 source: str = "") -> dict:
+        self._require_restricted_group(group)
+        self._require(actor, is_admin, "rename", group)
+        group.name = str(name or "").strip()[:120] or group.name
+        self.audit(actor, "rename", target=group.tag_hex,
+                   body_id=group.body_id or group.tag_hex, source=source)
+        await self.async_save_state()
+        return {"name": group.name}
+
+    async def async_delete_room(self, actor: str, is_admin: bool,
+                                group: Group, source: str = "") -> dict:
+        self._require_restricted_group(group)
+        self._require(actor, is_admin, "delete_room", group)
+        for member in group.members.values():
+            member.revoked = True
+        group.ended = True
+        await self.async_save_state()
+        await self.async_rotate_group(group)
+        self.audit(actor, "delete_room", target=group.tag_hex,
+                   body_id=group.body_id or group.tag_hex, source=source)
+        await self.async_save_state()
+        return {"ended": True}
+
+    async def async_revoke_member(self, actor: str, is_admin: bool,
+                                  group: Group, member_id: int,
+                                  rotate: bool = True) -> dict:
+        """Generic locked revoke (service path)."""
+        self._require_restricted_group(group)
+        if not is_admin:
+            raise Unauthorized
+        member = group.members.get(member_id)
+        if member is None:
+            raise HomeAssistantError("unknown member_id")
+        member.revoked = True
+        self.audit(actor, "revoke_member", target=str(member_id),
+                   body_id=group.body_id or group.tag_hex)
+        await self.async_save_state()
+        rotated = await self.async_rotate_group(group) if rotate else 0
+        return {"revoked": member_id, "epoch": group.epoch,
+                "key_updates_sent": rotated}
+
+    async def async_rotate_locked_group(
+            self, actor: str, is_admin: bool, group: Group) -> int:
+        """Generic locked rotate.  Internal Public Access rotation
+        uses async_rotate_group directly and is account-driven."""
+        self._require_restricted_group(group)
+        self._require(actor, is_admin, "rotate", group)
+        return await self.async_rotate_group(group)
 
     async def async_create_private(self, actor: str, is_admin: bool,
                                    name: str,
@@ -871,6 +982,7 @@ class LockedGroupsManager:
     async def async_end_private(self, actor: str, is_admin: bool,
                                 group_tag: str) -> dict:
         group = self.group_by_tag_hex(group_tag)
+        self._require_restricted_group(group)
         if group.kind != "private":
             raise HomeAssistantError("not a private chat")
         if not is_admin and self.member_for_user(group, actor) is None:
@@ -890,14 +1002,16 @@ class LockedGroupsManager:
     def me_payload(self, user_id: str | None, is_admin: bool) -> dict:
         groups = []
         if is_admin:
-            visible = list(self.groups.values())
+            visible = [g for g in self.groups.values()
+                       if not g.kind.startswith("public_")]
         else:
             # Members see their chats; heads/deputies also see every
             # room in their body so they can run it, member or not.
             managed = self.bodies_with_role(user_id, ("head", "deputy"))
             visible = [g for g in self.groups.values()
-                       if self.member_for_user(g, user_id) is not None
-                       or (g.body_id or g.tag_hex) in managed]
+                       if not g.kind.startswith("public_")
+                       and (self.member_for_user(g, user_id) is not None
+                            or (g.body_id or g.tag_hex) in managed)]
         for group in visible:
             member = self.member_for_user(group, user_id)
             body_role = self.role_in_body(
@@ -925,6 +1039,7 @@ class LockedGroupsManager:
                                in ("head", "deputy")) else [],
             })
         return {"is_admin": is_admin, "groups": groups,
+                "public_access": self.public_access_payload(is_admin),
                 "pending_bodies": self.pending_bodies()
                 if is_admin else [],
                 "transport_channels": list(self.transport_channels),
@@ -973,6 +1088,13 @@ class LockedGroupsManager:
                 if g.approval_status == "suspended"}),
             "private_chats": sum(1 for g in self.groups.values()
                                  if g.kind == "private" and not g.ended),
+            "public_accounts": len(self.public.accounts),
+            "public_private_chats": sum(
+                1 for g in self.groups.values()
+                if g.kind == "public_private" and not g.ended),
+            "public_group_chats": sum(
+                1 for g in self.groups.values()
+                if g.kind == "public_group" and not g.ended),
             "members": sum(1 for g in self.groups.values()
                            for m in g.members.values() if not m.revoked),
             "heads": sum(1 for g in self.groups.values()
@@ -1030,6 +1152,8 @@ class LockedGroupsManager:
         Returns True (it went out over the mesh).
         """
         self._require_live(group)  # pending/suspended: not live
+        # Wire/history form is the emoji shortcode (:smile:).
+        text = emoji_mod.encode(text)
         if len(text.encode("utf-8")) > protocol.max_message_bytes():
             raise protocol.ProtocolError(
                 f"message too long: {len(text.encode('utf-8'))} bytes, "
@@ -1069,6 +1193,7 @@ class LockedGroupsManager:
         # Emergency warnings carry a plain prefix so the app and this
         # integration can sort them into the emergency block even when
         # public and emergency share one channel slot.
+        text = emoji_mod.encode(text)
         wire_text = text
         if channel_kind == "emergency":
             # HA emergency warnings are signed so the app can mark
@@ -1148,6 +1273,11 @@ class LockedGroupsManager:
             if len(self._seen_packet_ids) > 4096:
                 self._seen_packet_ids = set(list(self._seen_packet_ids)[-2048:])
 
+        if message.startswith("MPA1:"):
+            if from_node != self.gateway_node_id:
+                await self.async_handle_public_control(
+                    message, from_node, channel)
+            return
         # A locked envelope is authenticated by its own keys, not by the
         # channel it arrived on, so one sent on the wrong channel by
         # mistake is still picked up and sorted into its group.
@@ -1223,6 +1353,9 @@ class LockedGroupsManager:
             verified = signed or (
                 from_node in self.authorized_emergency_nodes
                 and data.get("xeddsa_signed") is True)
+        # History/relay carry the shortcode form; signature was
+        # checked on the original text above.
+        text = emoji_mod.encode(text)
         if is_public_slot:
             history_key = kind  # "public" / "emergency" blocks
             event_kind = kind
@@ -1323,6 +1456,25 @@ class LockedGroupsManager:
                 envelope.member_id, group.tag_hex,
             )
             return
+        if group.kind.startswith("public_") and not (
+                member.user_id or "").startswith("admin:"):
+            sender_key = public_mod.username_key(member.name)
+            sender_account = self.public.accounts.get(sender_key)
+            if sender_account is None or sender_account.status != "active":
+                self.counters["public_blocked_drops"] += 1
+                return
+            if group.kind == "public_private":
+                others = [m for m in group.members.values()
+                          if m.member_id != member.member_id
+                          and not m.revoked]
+                if any(sender_key in (
+                        self.public.accounts.get(
+                            public_mod.username_key(o.name)).blocked
+                        if self.public.accounts.get(
+                            public_mod.username_key(o.name)) else [])
+                       for o in others):
+                    self.counters["public_blocked_drops"] += 1
+                    return
         if envelope.epoch != group.epoch:
             self.counters["stale_epoch"] += 1
             _LOGGER.warning(
@@ -1362,6 +1514,7 @@ class LockedGroupsManager:
         except UnicodeDecodeError:
             self.counters["failed_envelopes"] += 1
             return
+        text = emoji_mod.encode(text)
         first_from, first_packet = self._uplink_parts.pop_meta() or (
             from_node, packet_id)
         self.counters["locked_accepted"] += 1
@@ -1380,6 +1533,724 @@ class LockedGroupsManager:
         await self.async_send_group_text(
             group, text, sender_member_id=member.member_id,
             store_history=False, message_id=message_id)
+
+    # -- Public Access ---------------------------------------------------
+    # Everybody makes their own account in the app and logs in over
+    # the mesh (MPA1 control frames on the transport slot).  Private
+    # 1-1 and group chats are locked Groups relayed by the MLG2
+    # path; public + emergency channels live under this sign-in in
+    # the app.  No admin surface shows message content or passwords.
+
+    def public_access_payload(self, is_admin: bool) -> dict:
+        payload = {
+            "label": "Public Access",
+            "accounts": len(self.public.accounts),
+            "private_chats": sum(
+                1 for g in self.groups.values()
+                if g.kind == "public_private" and not g.ended),
+            "group_chats": sum(
+                1 for g in self.groups.values()
+                if g.kind == "public_group" and not g.ended),
+            "public_channel_slot": self.public_channel,
+            "emergency_channel_slot": self.emergency_channel,
+            "transport_channel_slot": self.transport_channel,
+        }
+        if is_admin:
+            payload["account_list"] = [
+                a.public_dict() for a in sorted(
+                    self.public.accounts.values(),
+                    key=lambda a: a.key)]
+            # Chat names/members only, never content: the admin
+            # needs a chat to pick for a logged break-glass join.
+            payload["chat_list"] = [{
+                "group_tag": g.tag_hex, "name": g.name, "kind": g.kind,
+                "members": [m.name for m in g.members.values()
+                            if not m.revoked],
+                "admin_joined": any(
+                    (m.user_id or "").startswith("admin:")
+                    and not m.revoked for m in g.members.values()),
+            } for g in self.groups.values()
+                if g.kind.startswith("public_") and not g.ended]
+        return payload
+
+    async def async_admin_break_glass_join(
+            self, actor: str, is_admin: bool, group: Group,
+            reason: str, source: str = "") -> dict:
+        """Dedicated, logged admin join of a Public Access chat.
+
+        The ONLY admin path into a public_ chat: silent generic
+        add/provision/remove/rotate/rename/delete stay refused.
+        Reason is required, audited with chat + time, relayed to
+        the members as a system notice, and the key rotates
+        BEFORE the admin is added, so the admin bundle opens
+        future messages only, never past ones."""
+        if not is_admin or not actor:
+            raise Unauthorized
+        if not group.kind.startswith("public_") or group.ended:
+            raise HomeAssistantError("not a Public Access chat")
+        clean_reason = " ".join(str(reason or "").split())[:160]
+        if not clean_reason:
+            raise HomeAssistantError(
+                "a reason is required; members will see it")
+        if any((m.user_id or "") == f"admin:{actor}" and not m.revoked
+               for m in group.members.values()):
+            raise HomeAssistantError("admin already joined this chat")
+        await self.async_rotate_group(group)  # future messages only
+        member = group.add_member(
+            "Admin", user_id=f"admin:{actor}", role="worker")
+        bundle = group.claim_bundle(
+            member, actor, server_public_key=self.signing_public_key,
+            channel_slot=self.effective_channel_slot(group))
+        bundle["kind"] = group.kind
+        bundle["member_names"] = {
+            str(m.member_id): m.name
+            for m in group.members.values() if not m.revoked}
+        self.audit(actor, "admin_break_glass_join",
+                   target=group.tag_hex, body_id="public_access",
+                   source=source, detail=f"reason: {clean_reason}")
+        await self.async_save_state()
+        await self.async_send_group_text(
+            group,
+            f"Admin joined this chat. Reason: {clean_reason}",
+            sender_member_id=member.member_id)
+        return {"joined": True, "group_tag": group.tag_hex,
+                "member_id": member.member_id, "epoch": group.epoch,
+                "reason": clean_reason,
+                "provisioning_bundle": bundle}
+
+    async def async_admin_break_glass_leave(
+            self, actor: str, is_admin: bool, group: Group,
+            source: str = "") -> dict:
+        """Admin leaves a break-glass join; key rotates again so
+        nothing after the leave opens for the admin bundle."""
+        if not is_admin or not actor:
+            raise Unauthorized
+        if not group.kind.startswith("public_"):
+            raise HomeAssistantError("not a Public Access chat")
+        member = next(
+            (m for m in group.members.values()
+             if (m.user_id or "") == f"admin:{actor}"
+             and not m.revoked), None)
+        if member is None:
+            raise HomeAssistantError("admin has not joined this chat")
+        await self.async_send_group_text(
+            group, "Admin left this chat.",
+            sender_member_id=member.member_id)
+        member.revoked = True
+        await self.async_save_state()
+        await self.async_rotate_group(group)
+        self.audit(actor, "admin_break_glass_leave",
+                   target=group.tag_hex, body_id="public_access",
+                   source=source)
+        await self.async_save_state()
+        return {"left": True, "group_tag": group.tag_hex,
+                "epoch": group.epoch}
+
+    async def _async_delete_public_account(self, account) -> None:
+        """Delete one Public Access account for good: revoke them
+        from every public chat and rotate those chats (future
+        messages stop opening for their keys), drop their
+        requests/invites, and remove them from other people's
+        contacts/blocked lists. Shared by admin delete and the
+        person's own proof-gated delete in the app."""
+        key = account.key
+        for group in list(self.groups.values()):
+            if not group.kind.startswith("public_"):
+                continue
+            member = next(
+                (m for m in group.members.values()
+                 if public_mod.username_key(m.name) == key
+                 and not m.revoked), None)
+            if member is not None:
+                member.revoked = True
+                if not any(not m.revoked
+                           for m in group.members.values()):
+                    group.ended = True
+                await self.async_rotate_group(group)
+        self.public.requests = [
+            r for r in self.public.requests
+            if key not in (r.get("from"), r.get("to"))]
+        self.public.invites = [
+            r for r in self.public.invites
+            if key not in (r.get("from"), r.get("to"))]
+        for other in self.public.accounts.values():
+            if key in other.contacts:
+                other.contacts.remove(key)
+            if key in other.blocked:
+                other.blocked.remove(key)
+        del self.public.accounts[key]
+
+    async def async_public_admin_action(
+            self, actor: str, is_admin: bool, action: str,
+            username: str) -> dict:
+        if not is_admin:
+            raise Unauthorized
+        key = public_mod.username_key(username)
+        account = self.public.accounts.get(key)
+        if account is None:
+            raise HomeAssistantError("unknown username")
+        if action == "public_disable":
+            account.status = "disabled"
+        elif action == "public_enable":
+            account.status = "active"
+            account.failed_logins = 0
+            account.lock_until = 0
+            account.failed_recoveries = 0
+            account.recovery_lock_until = 0
+        elif action == "public_reset_login":
+            # Password login stops; the person sets a new password
+            # with their recovery code in the app.  No password is
+            # ever shown or set here.
+            account.status = "reset"
+            account.verifier = b""
+            account.salt = b""
+        elif action == "public_delete":
+            await self._async_delete_public_account(account)
+        else:
+            raise HomeAssistantError(f"unknown action {action!r}")
+        self.audit(actor, action, target=key)
+        await self.async_save_state()
+        return {"username": account.username,
+                "status": account.status if action != "public_delete"
+                else "deleted"}
+
+    # MPA1 frame: MPA1:<json {v,id,i,n,e,d}> chunked under 200 bytes.
+    # e = ephemeral X25519 public key (b85, first frame carries it,
+    # repeats are fine); d = b85 chunk of the sealed payload.
+    # Hello frames carry "h":1 and a plain JSON payload.
+    def _control_frames(self, payload: bytes, eph_public: bytes,
+                        hello: bool = False) -> list[str]:
+        msg_id = os.urandom(4).hex()
+        chunks = [payload[i:i + 72]
+                  for i in range(0, len(payload), 72)] or [b""]
+        frames = []
+        for i, chunk in enumerate(chunks):
+            frame = {"v": 1, "id": msg_id, "i": i, "n": len(chunks),
+                     "e": base64.b85encode(eph_public).decode()
+                     if eph_public else "",
+                     "d": base64.b85encode(chunk).decode()}
+            if hello:
+                frame["h"] = 1
+            frames.append("MPA1:" + json.dumps(frame, separators=(",", ":")))
+        return frames
+
+    async def async_handle_public_control(
+            self, message: str, from_node: Any, channel: Any) -> None:
+        try:
+            frame = json.loads(message[len("MPA1:"):])
+            msg_id = str(frame["id"])[:16]
+            index, count = int(frame["i"]), int(frame["n"])
+            if not (0 <= index < count <= 32):
+                raise ValueError
+            chunk = base64.b85decode(str(frame["d"]).encode())
+            eph = (base64.b85decode(str(frame["e"]).encode())
+                   if frame.get("e") else b"")
+        except Exception:
+            self.counters["public_control_drops"] += 1
+            return
+        now = time.monotonic()
+        for key in [k for k, v in self._control_parts.items()
+                    if now - v["at"] > 600]:
+            del self._control_parts[key]
+        # Parts are keyed by sender + message id: another node
+        # reusing/guessing an id cannot splice into this set.
+        parts_key = (str(from_node), msg_id)
+        entry = self._control_parts.setdefault(
+            parts_key, {"n": count, "parts": {}, "eph": eph,
+                        "hello": bool(frame.get("h")), "at": now,
+                        "from": from_node})
+        if (entry["n"] != count
+                or entry["hello"] != bool(frame.get("h"))
+                or (eph and entry["eph"] and eph != entry["eph"])
+                or (index in entry["parts"]
+                    and entry["parts"][index] != chunk)
+                or len(self._control_parts) > 64):
+            self._control_parts.pop(parts_key, None)
+            self.counters["public_control_drops"] += 1
+            return
+        if eph:
+            entry["eph"] = eph
+        entry["parts"][index] = chunk
+        if len(entry["parts"]) < count:
+            return
+        payload = b"".join(entry["parts"][i] for i in range(count))
+        hello, eph = entry["hello"], entry["eph"]
+        del self._control_parts[parts_key]
+        slot = channel if isinstance(channel, int) \
+            and not isinstance(channel, bool) and 0 <= channel <= 7 \
+            else self.transport_channel
+        try:
+            if hello:
+                request = json.loads(payload.decode())
+                result = {"op": "hello", "nonce": request.get("nonce", ""),
+                          "signing_public_key": base64.b64encode(
+                              self.signing_public_key).decode(),
+                          "x_public_key": base64.b64encode(
+                              self._x_public_key or b"").decode(),
+                          "transport_slot": self.transport_channel,
+                          "public_slot": self.public_channel,
+                          "emergency_slot": self.emergency_channel}
+                reply = self._signed_control_reply(result)
+                frames = self._control_frames(reply, b"", hello=True)
+            else:
+                if self._x_private_key is None:
+                    raise protocol.ProtocolError("no control key")
+                shared = protocol.x25519_shared(self._x_private_key, eph)
+                request = json.loads(protocol.open_control(
+                    protocol.control_key(shared, b"request"),
+                    payload).decode())
+                result = await self._async_public_op(request, from_node)
+                reply = protocol.seal_control(
+                    protocol.control_key(shared, b"reply"),
+                    self._signed_control_reply(result))
+                frames = self._control_frames(reply, b"")
+        except Exception:
+            self.counters["public_control_drops"] += 1
+            return
+        for text in frames:
+            await self._async_send_mesh_text(text, slot)
+
+    def _signed_control_reply(self, result: dict) -> bytes:
+        body = json.dumps(result, separators=(",", ":"),
+                          sort_keys=True).encode()
+        sig = protocol.sign(self._ensure_signing_key(),
+                            b"mpa1/reply\x00" + body)
+        return json.dumps(
+            {"result": result,
+             "sig": base64.b85encode(sig).decode()},
+            separators=(",", ":")).encode()
+
+    def _public_account(self, request: dict, *, proof_op: str | None = None):
+        account = self.public.accounts.get(
+            public_mod.username_key(request.get("username", "")))
+        if account is None or account.status != "active":
+            raise HomeAssistantError("log in first")
+        if proof_op is not None and not account.check_proof(
+                proof_op, str(request.get("nonce", "")),
+                str(request.get("proof", ""))):
+            raise HomeAssistantError("bad proof")
+        return account
+
+    def _public_chats_for(self, account) -> list[Group]:
+        return [g for g in self.groups.values()
+                if g.kind.startswith("public_") and not g.ended
+                and any(public_mod.username_key(m.name) == account.key
+                        and not m.revoked
+                        for m in g.members.values())]
+
+    def _public_sync(self, account) -> dict:
+        chats = []
+        for group in self._public_chats_for(account):
+            member = next(
+                m for m in group.members.values()
+                if public_mod.username_key(m.name) == account.key
+                and not m.revoked)
+            bundle = group.provisioning_bundle(
+                member, server_public_key=self.signing_public_key,
+                channel_slot=self.effective_channel_slot(group))
+            bundle["kind"] = group.kind
+            bundle["member_names"] = {
+                str(m.member_id): m.name
+                for m in group.members.values() if not m.revoked}
+            sealed = protocol.seal_with_secret(
+                account.account_secret,
+                b"bundle/" + group.tag_hex.encode(),
+                json.dumps(bundle).encode())
+            chats.append({
+                "group_tag": group.tag_hex, "name": group.name,
+                "kind": group.kind,
+                "members": [m.name for m in group.members.values()
+                            if not m.revoked],
+                "creator": next(
+                    (m.name for m in group.members.values()
+                     if m.role == "head" and not m.revoked), ""),
+                "sealed_bundle": base64.b85encode(sealed).decode()})
+        names = {k: a.username for k, a in self.public.accounts.items()}
+        return {
+            "username": account.username,
+            "contacts": [names.get(c, c) for c in account.contacts],
+            "blocked": [names.get(c, c) for c in account.blocked],
+            "requests_in": [names.get(r["from"], r["from"])
+                            for r in self.public.requests
+                            if r.get("to") == account.key],
+            "requests_out": [names.get(r["to"], r["to"])
+                             for r in self.public.requests
+                             if r.get("from") == account.key],
+            "invites": [{
+                "group_tag": r["group_tag"],
+                "group_name": (self.groups[bytes.fromhex(
+                    r["group_tag"])].name
+                    if bytes.fromhex(r["group_tag"]) in self.groups
+                    else ""),
+                "from": names.get(r["from"], r["from"])}
+                for r in self.public.invites
+                if r.get("to") == account.key],
+            "chats": chats,
+            "public_slot": self.public_channel,
+            "emergency_slot": self.emergency_channel,
+            "transport_slot": self.transport_channel}
+
+    async def _async_public_op(self, request: dict, from_node: Any) -> dict:
+        op = str(request.get("op", ""))
+        try:
+            return await self._async_public_op_inner(op, request, from_node)
+        except (HomeAssistantError, Unauthorized) as err:
+            return {"op": op, "error": str(err) or "not allowed"}
+
+    async def _async_public_op_inner(
+            self, op: str, request: dict, from_node: Any) -> dict:
+        now = int(time.time())
+        if op == "signup":
+            username = str(request.get("username", "")).strip()
+            problem = public_mod.valid_username(username)
+            if problem:
+                raise HomeAssistantError(problem)
+            key = public_mod.username_key(username)
+            if key in self.public.accounts:
+                raise HomeAssistantError("username is taken")
+            if len(self.public.accounts) >= public_mod.MAX_ACCOUNTS:
+                raise HomeAssistantError("account limit reached")
+            recent = [e for e in self.public.signup_log
+                      if e.get("node") == from_node
+                      and now - int(e.get("at", 0)) < 3600]
+            if len(recent) >= public_mod.SIGNUP_PER_NODE_HOUR:
+                raise HomeAssistantError(
+                    "too many new accounts from this node; wait an hour")
+            salt = base64.b64decode(request["salt"])
+            verifier = base64.b64decode(request["verifier"])
+            secret = base64.b64decode(request["account_secret"])
+            if len(salt) < 8 or len(verifier) != 32 or len(secret) != 32:
+                raise HomeAssistantError("bad signup")
+            account = public_mod.Account(
+                username=username, salt=salt, verifier=verifier,
+                account_secret=secret,
+                recovery_hash=str(request.get("recovery_hash", "")),
+                last_login_at=now)
+            self.public.accounts[key] = account
+            self.public.signup_log.append({"node": from_node, "at": now})
+            self.audit(key, "public_signup", target=key)
+            await self.async_save_state()
+            return {"op": op, **self._public_sync(account)}
+        if op == "login_salt":
+            account = self.public.accounts.get(
+                public_mod.username_key(request.get("username", "")))
+            if account is None or account.status == "disabled":
+                raise HomeAssistantError("no such account")
+            if account.status == "reset":
+                raise HomeAssistantError(
+                    "login was reset; use your recovery code")
+            return {"op": op,
+                    "salt": base64.b64encode(account.salt).decode()}
+        if op == "login":
+            account = self.public.accounts.get(
+                public_mod.username_key(request.get("username", "")))
+            if account is None or account.status != "active":
+                raise HomeAssistantError("wrong username or password")
+            if account.lock_until > now:
+                raise HomeAssistantError(
+                    "too many wrong passwords; wait and try again")
+            verifier = base64.b64decode(request.get("verifier", ""))
+            if not hmac.compare_digest(verifier, account.verifier):
+                account.failed_logins += 1
+                if account.failed_logins >= public_mod.LOGIN_FAIL_LIMIT:
+                    account.lock_until = now + public_mod.LOGIN_LOCK_SECONDS
+                    account.failed_logins = 0
+                await self.async_save_state()
+                raise HomeAssistantError("wrong username or password")
+            account.failed_logins = 0
+            account.last_login_at = now
+            await self.async_save_state()
+            return {"op": op,
+                    "account_secret": base64.b64encode(
+                        account.account_secret).decode(),
+                    **self._public_sync(account)}
+        if op == "recover":
+            account = self.public.accounts.get(
+                public_mod.username_key(request.get("username", "")))
+            if account is None or account.status == "disabled":
+                raise HomeAssistantError("no such account")
+            if account.recovery_lock_until > now:
+                raise HomeAssistantError(
+                    "too many wrong recovery codes; wait and try again")
+            if not account.recovery_hash or not hmac.compare_digest(
+                    public_mod.recovery_hash(
+                        str(request.get("recovery_code", ""))),
+                    account.recovery_hash):
+                account.failed_recoveries += 1
+                if account.failed_recoveries >= \
+                        public_mod.RECOVERY_FAIL_LIMIT:
+                    account.recovery_lock_until = (
+                        now + public_mod.RECOVERY_LOCK_SECONDS)
+                    account.failed_recoveries = 0
+                await self.async_save_state()
+                raise HomeAssistantError("wrong recovery code")
+            salt = base64.b64decode(request["salt"])
+            verifier = base64.b64decode(request["verifier"])
+            if len(salt) < 8 or len(verifier) != 32:
+                raise HomeAssistantError("bad new password")
+            account.salt, account.verifier = salt, verifier
+            account.status = "active"
+            account.failed_logins = 0
+            account.lock_until = 0
+            account.failed_recoveries = 0
+            account.recovery_lock_until = 0
+            account.last_login_at = now
+            self.audit(account.key, "public_recover", target=account.key)
+            await self.async_save_state()
+            return {"op": op,
+                    "account_secret": base64.b64encode(
+                        account.account_secret).decode(),
+                    **self._public_sync(account)}
+
+        # Everything below needs the account proof (HMAC of the
+        # account secret over op+nonce; nonce is single-use).
+        account = self._public_account(request, proof_op=op)
+        target_key = public_mod.username_key(request.get("target", ""))
+        target = self.public.accounts.get(target_key)
+
+        if op == "sync":
+            return {"op": op, **self._public_sync(account)}
+        if op == "delete_account":
+            # Self-delete, proof-gated above like every authed op:
+            # only the account holder's own secret can do this.
+            username = account.username
+            await self._async_delete_public_account(account)
+            self.audit(username.lower(), "public_delete_self",
+                       target=username.lower())
+            await self.async_save_state()
+            return {"op": op, "username": username, "deleted": True}
+        if op == "add":
+            if target is None or target.status != "active":
+                raise HomeAssistantError("no such username")
+            if target.key == account.key:
+                raise HomeAssistantError("that is your own username")
+            if account.key in target.blocked:
+                raise HomeAssistantError("request not sent")
+            if target.key in account.contacts:
+                raise HomeAssistantError("already added")
+            if any(r.get("from") == account.key
+                   and r.get("to") == target.key
+                   for r in self.public.requests):
+                raise HomeAssistantError("request already sent")
+            if sum(1 for r in self.public.requests
+                   if r.get("from") == account.key) \
+                    >= public_mod.MAX_PENDING_REQUESTS:
+                raise HomeAssistantError("too many pending requests")
+            # They already asked you: adding back accepts both ways.
+            reverse = [r for r in self.public.requests
+                       if r.get("from") == target.key
+                       and r.get("to") == account.key]
+            if reverse:
+                return await self._public_accept(account, target, op)
+            self.public.requests.append(
+                {"from": account.key, "to": target.key,
+                 "created_at": now})
+            await self.async_save_state()
+            return {"op": op, **self._public_sync(account)}
+        if op in ("accept", "decline", "block", "unblock", "report"):
+            if target is None:
+                raise HomeAssistantError("no such username")
+            if op == "accept":
+                if not any(r.get("from") == target.key
+                           and r.get("to") == account.key
+                           for r in self.public.requests):
+                    raise HomeAssistantError("no request from them")
+                return await self._public_accept(account, target, op)
+            if op == "decline":
+                self.public.requests = [
+                    r for r in self.public.requests
+                    if not (r.get("from") == target.key
+                            and r.get("to") == account.key)]
+            elif op == "block":
+                if target.key not in account.blocked:
+                    account.blocked.append(target.key)
+                self.public.requests = [
+                    r for r in self.public.requests
+                    if target.key not in (r.get("from"), r.get("to"))
+                    or account.key not in (r.get("from"), r.get("to"))]
+                self.public.invites = [
+                    r for r in self.public.invites
+                    if not (r.get("from") == target.key
+                            and r.get("to") == account.key)]
+            elif op == "unblock":
+                if target.key in account.blocked:
+                    account.blocked.remove(target.key)
+            elif op == "report":
+                account.report_log = [
+                    t for t in account.report_log if now - t < 3600]
+                if len(account.report_log) >= \
+                        public_mod.REPORTS_PER_HOUR:
+                    raise HomeAssistantError(
+                        "too many reports; wait and try again")
+                account.report_log.append(now)
+                target.reports += 1
+                self.audit(account.key, "public_report",
+                           target=target.key)
+            await self.async_save_state()
+            return {"op": op, **self._public_sync(account)}
+        if op == "create_group":
+            name = str(request.get("name", "")).strip()[:60]
+            if not name:
+                raise HomeAssistantError("group needs a name")
+            created = sum(
+                1 for g in self.groups.values()
+                if g.kind == "public_group" and not g.ended
+                and any(public_mod.username_key(m.name) == account.key
+                        and m.role == "head" and not m.revoked
+                        for m in g.members.values()))
+            if created >= public_mod.MAX_GROUPS_CREATED:
+                raise HomeAssistantError("group limit reached")
+            group = create_group(
+                name, body_id="public_access", body_name="Public Access",
+                kind="public_group",
+                channel_slot=self.transport_channel)
+            while group.tag in self.groups:
+                group = create_group(
+                    name, body_id="public_access",
+                    body_name="Public Access", kind="public_group",
+                    channel_slot=self.transport_channel)
+            self.groups[group.tag] = group
+            group.add_member(account.username,
+                             user_id=f"public:{account.key}", role="head")
+            for invitee in list(request.get("invite") or [])[:50]:
+                await self._public_invite(account, group, str(invitee))
+            self.audit(account.key, "public_create_group",
+                       target=group.tag_hex)
+            await self.async_save_state()
+            return {"op": op, **self._public_sync(account)}
+        if op == "invite":
+            group = self._public_group(request, account, creator_only=True)
+            await self._public_invite(
+                account, group, str(request.get("target", "")))
+            await self.async_save_state()
+            return {"op": op, **self._public_sync(account)}
+        if op in ("accept_invite", "decline_invite"):
+            tag = str(request.get("group_tag", ""))
+            invite = next(
+                (r for r in self.public.invites
+                 if r.get("group_tag") == tag
+                 and r.get("to") == account.key), None)
+            if invite is None:
+                raise HomeAssistantError("no invite for that group")
+            self.public.invites.remove(invite)
+            if op == "accept_invite":
+                group = self.groups.get(bytes.fromhex(tag))
+                if group is None or group.ended:
+                    raise HomeAssistantError("group is gone")
+                members = [m for m in group.members.values()
+                           if not m.revoked]
+                if len(members) >= public_mod.MAX_GROUP_MEMBERS:
+                    raise HomeAssistantError("group is full")
+                if not any(public_mod.username_key(m.name) == account.key
+                           for m in members):
+                    if members:
+                        await self.async_rotate_group(group)
+                    group.add_member(
+                        account.username,
+                        user_id=f"public:{account.key}")
+            await self.async_save_state()
+            return {"op": op, **self._public_sync(account)}
+        if op in ("remove_member", "leave"):
+            group = self._public_group(
+                request, account,
+                creator_only=(op == "remove_member"))
+            victim_key = target_key if op == "remove_member" \
+                else account.key
+            victim = next(
+                (m for m in group.members.values()
+                 if public_mod.username_key(m.name) == victim_key
+                 and not m.revoked), None)
+            if victim is None:
+                raise HomeAssistantError("not a member")
+            if op == "remove_member" and victim_key == account.key:
+                raise HomeAssistantError("use leave for yourself")
+            victim.revoked = True
+            remaining = [m for m in group.members.values()
+                         if not m.revoked]
+            if not remaining:
+                group.ended = True
+            elif victim.role == "head":
+                remaining[0].role = "head"
+            await self.async_rotate_group(group)
+            self.audit(account.key, f"public_{op}",
+                       target=group.tag_hex)
+            await self.async_save_state()
+            return {"op": op, **self._public_sync(account)}
+        raise HomeAssistantError(f"unknown op {op!r}")
+
+    def _public_group(self, request: dict, account,
+                      creator_only: bool = False) -> Group:
+        try:
+            group = self.groups.get(
+                bytes.fromhex(str(request.get("group_tag", ""))))
+        except ValueError:
+            group = None
+        if group is None or group.kind != "public_group" or group.ended:
+            raise HomeAssistantError("unknown group")
+        member = next(
+            (m for m in group.members.values()
+             if public_mod.username_key(m.name) == account.key
+             and not m.revoked), None)
+        if member is None or (creator_only and member.role != "head"):
+            raise Unauthorized
+        return group
+
+    async def _public_invite(self, account, group: Group,
+                             username: str) -> None:
+        target = self.public.accounts.get(
+            public_mod.username_key(username))
+        if target is None or target.status != "active":
+            raise HomeAssistantError(f"no such username: {username}")
+        if account.key in target.blocked:
+            raise HomeAssistantError("invite not sent")
+        if any(public_mod.username_key(m.name) == target.key
+               and not m.revoked for m in group.members.values()):
+            return
+        if any(r.get("group_tag") == group.tag_hex
+               and r.get("to") == target.key
+               for r in self.public.invites):
+            return
+        if sum(1 for r in self.public.invites
+               if r.get("to") == target.key) \
+                >= public_mod.MAX_PENDING_REQUESTS:
+            raise HomeAssistantError("their invite list is full")
+        self.public.invites.append(
+            {"group_tag": group.tag_hex, "from": account.key,
+             "to": target.key, "created_at": int(time.time())})
+
+    async def _public_accept(self, account, target, op: str) -> dict:
+        self.public.requests = [
+            r for r in self.public.requests
+            if {r.get("from"), r.get("to")} != {account.key, target.key}]
+        for a, b in ((account, target), (target, account)):
+            if b.key not in a.contacts:
+                if len(a.contacts) >= public_mod.MAX_CONTACTS:
+                    raise HomeAssistantError("contact limit reached")
+                a.contacts.append(b.key)
+        existing = next(
+            (g for g in self.groups.values()
+             if g.kind == "public_private" and not g.ended
+             and {public_mod.username_key(m.name)
+                  for m in g.members.values() if not m.revoked}
+             == {account.key, target.key}), None)
+        if existing is None:
+            group = create_group(
+                "Private chat", body_id="public_access",
+                body_name="Public Access", kind="public_private",
+                channel_slot=self.transport_channel)
+            while group.tag in self.groups:
+                group = create_group(
+                    "Private chat", body_id="public_access",
+                    body_name="Public Access", kind="public_private",
+                    channel_slot=self.transport_channel)
+            self.groups[group.tag] = group
+            group.add_member(account.username,
+                             user_id=f"public:{account.key}")
+            group.add_member(target.username,
+                             user_id=f"public:{target.key}")
+        self.audit(account.key, "public_accept", target=target.key)
+        await self.async_save_state()
+        return {"op": op, **self._public_sync(account)}
 
     def _fire_message_event(
         self, kind: str, group_tag: str | None, member_id: int | None,
@@ -1420,6 +2291,7 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
     async def add_member_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
         group = manager.group_by_tag_hex(call.data["group_tag"])
+        manager._require_restricted_group(group)
         manager._require_live(group)  # no bundles before approval
         member = await manager.async_add_member(
             group, call.data["name"], node_id=call.data.get("node_id"),
@@ -1445,24 +2317,16 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
     async def revoke_member_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
         group = manager.group_by_tag_hex(call.data["group_tag"])
-        member = group.members.get(call.data["member_id"])
-        if member is None:
-            raise HomeAssistantError("unknown member_id")
-        member.revoked = True
-        manager.audit(call.context.user_id or "system", "revoke_member",
-                      target=str(member.member_id),
-                      body_id=group.body_id or group.tag_hex)
-        await manager.async_save_state()
-        rotated = 0
-        if call.data.get("rotate_key", True):
-            rotated = await manager.async_rotate_group(group)
-        return {"revoked": member.member_id, "epoch": group.epoch,
-                "key_updates_sent": rotated}
+        return await manager.async_revoke_member(
+            call.context.user_id or "system", True, group,
+            call.data["member_id"],
+            rotate=bool(call.data.get("rotate_key", True)))
 
     async def rotate_key_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
         group = manager.group_by_tag_hex(call.data["group_tag"])
-        sent = await manager.async_rotate_group(group)
+        sent = await manager.async_rotate_locked_group(
+            call.context.user_id or "system", True, group)
         manager.audit(call.context.user_id or "system", "rotate",
                       target=group.tag_hex,
                       body_id=group.body_id or group.tag_hex)
@@ -1472,6 +2336,7 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
     async def send_group_service(call: ServiceCall) -> None:
         await _async_require_admin(hass, call)
         group = manager.group_by_tag_hex(call.data["group_tag"])
+        manager._require_restricted_group(group)
         try:
             await manager.async_send_group_text(group, call.data["text"])
         except protocol.ProtocolError as err:
@@ -1510,10 +2375,25 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
         return await manager.async_suspend_body(
             call.context.user_id or "system", True, call.data["body_id"])
 
+    async def break_glass_join_service(call: ServiceCall) -> dict[str, Any]:
+        await _async_require_admin(hass, call)
+        group = manager.group_by_tag_hex(call.data["group_tag"])
+        return await manager.async_admin_break_glass_join(
+            call.context.user_id or "system", True, group,
+            call.data["reason"])
+
+    async def break_glass_leave_service(call: ServiceCall) -> dict[str, Any]:
+        await _async_require_admin(hass, call)
+        group = manager.group_by_tag_hex(call.data["group_tag"])
+        return await manager.async_admin_break_glass_leave(
+            call.context.user_id or "system", True, group)
+
     async def list_groups_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
         groups = []
         for g in manager.groups.values():
+            if g.kind.startswith("public_"):
+                continue
             entry = g.public_dict()
             entry["channel_slot"] = manager.effective_channel_slot(g)
             groups.append(entry)
@@ -1566,6 +2446,13 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
          SupportsResponse.ONLY),
         ("reject_body", reject_body_service,
          vol.Schema({vol.Required("body_id"): cv.string}),
+         SupportsResponse.ONLY),
+        ("admin_break_glass_join", break_glass_join_service,
+         vol.Schema({vol.Required("group_tag"): cv.string,
+                     vol.Required("reason"): cv.string}),
+         SupportsResponse.ONLY),
+        ("admin_break_glass_leave", break_glass_leave_service,
+         vol.Schema({vol.Required("group_tag"): cv.string}),
          SupportsResponse.ONLY),
         ("suspend_body", suspend_body_service,
          vol.Schema({vol.Required("body_id"): cv.string}),

@@ -101,7 +101,7 @@ class Group:
     previous_epoch: int | None = None
     previous_group_key: bytes | None = None
     members: dict[int, Member] = field(default_factory=dict)
-    # A body (club/department) can hold several rooms; every room is its
+    # A body can hold several rooms; every room is its
     # own locked Group with its own key, sharing one body_id.  Heads of
     # the body manage every room in it.  kind "private" is a locked
     # one-to-one chat between two public users (a group of two).
@@ -110,8 +110,7 @@ class Group:
     kind: str = "group"
     # Assigned private transport slot.  None = the integration's
     # default transport slot (existing groups migrate to that).
-    # Several groups may share one slot; another set (fire/rescue/
-    # ambulance) can be put on another slot.
+    # Several groups may share one slot; another set can be put on another slot.
     channel_slot: int | None = None
     # Approval gate: a body a head sets up starts "pending" — chats
     # and members can be set up, but nothing is live (no relay, no

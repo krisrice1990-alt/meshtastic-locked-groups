@@ -25,10 +25,21 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
     if data.get("group_tag"):
         group = manager.group_by_tag_hex(str(data["group_tag"]))
 
+    if action in ("public_disable", "public_enable",
+                  "public_reset_login", "public_delete"):
+        return await manager.async_public_admin_action(
+            actor, is_admin, action, str(data.get("username", "")))
+    if action == "admin_break_glass_join" and group is not None:
+        return await manager.async_admin_break_glass_join(
+            actor, is_admin, group, str(data.get("reason", "")),
+            source=source)
+    if action == "admin_break_glass_leave" and group is not None:
+        return await manager.async_admin_break_glass_leave(
+            actor, is_admin, group, source=source)
     if action == "me":
         return manager.me_payload(user_id, is_admin)
     if action == "create_body":
-        # Fire/Rescue/Ambulance head sets up their own body and
+        # A head sets up their own body and
         # becomes its head; locked out from every other body.
         # Created but NOT live: pending until the top admin
         # approves it and chooses its channel.  Admin-created
@@ -89,23 +100,12 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
         return {"group_tag": room.tag_hex, "name": room.name,
                 "body_id": room.body_id}
     if action == "rename" and group is not None:
-        manager._require(actor, is_admin, "rename", group)
-        group.name = str(data.get("name", "")).strip()[:120] or group.name
-        manager.audit(actor, "rename", target=group.tag_hex,
-                      body_id=group.body_id or group.tag_hex, source=source)
-        await manager.async_save_state()
-        return {"name": group.name}
+        return await manager.async_rename_group(
+            actor, is_admin, group, str(data.get("name", "")),
+            source=source)
     if action == "delete_room" and group is not None:
-        manager._require(actor, is_admin, "delete_room", group)
-        for member in group.members.values():
-            member.revoked = True
-        group.ended = True
-        await manager.async_save_state()
-        await manager.async_rotate_group(group)
-        manager.audit(actor, "delete_room", target=group.tag_hex,
-                      body_id=group.body_id or group.tag_hex, source=source)
-        await manager.async_save_state()
-        return {"ended": True}
+        return await manager.async_delete_room(
+            actor, is_admin, group, source=source)
     if action == "add_member" and group is not None:
         manager._require(actor, is_admin, "add_member", group)
         role = str(data.get("role", "worker"))
@@ -156,8 +156,8 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
             actor, is_admin, group, int(data["member_id"]),
             str(data.get("role", "worker")))
     if action == "rotate" and group is not None:
-        manager._require(actor, is_admin, "rotate", group)
-        sent = await manager.async_rotate_group(group)
+        sent = await manager.async_rotate_locked_group(
+            actor, is_admin, group)
         manager.audit(actor, "rotate", target=group.tag_hex,
                       body_id=group.body_id or group.tag_hex, source=source)
         await manager.async_save_state()

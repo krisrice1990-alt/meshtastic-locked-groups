@@ -28,7 +28,7 @@
         "title": "Meshtastic Locked Groups",
         "data_description": {
           "fallback_channels": "Spare gateway slots. Plain text there is filed to that channel and relayed back on the same slot. The gateway radio must have these channels loaded to hear them.",
-          "transport_channels": "Bodies/groups are assigned to one of these private slots: several groups share one slot, another set (fire/rescue/ambulance) uses another. Default is slot 1 only. Add a slot here only after setting that private channel up on the gateway and member radios, and remove it from fallback slots.",
+          "transport_channels": "Bodies/groups are assigned to one of these private slots: several groups share one slot, another set uses another. Default is slot 1 only. Add a slot here only after setting that private channel up on the gateway and member radios, and remove it from fallback slots.",
           "plain_channel_relay": "Plain text from any Meshtastic app is filed by channel and relayed back on the same slot (slot 7 = eighth channel). Public is filed public and not relayed back. Plain text on a locked channel stays plain, never a locked group message."
         }
       }
@@ -59,7 +59,7 @@
         "title": "Meshtastic Locked Groups",
         "data_description": {
           "fallback_channels": "Spare gateway slots. Plain text there is filed to that channel and relayed back on the same slot. The gateway radio must have these channels loaded to hear them.",
-          "transport_channels": "Bodies/groups are assigned to one of these private slots: several groups share one slot, another set (fire/rescue/ambulance) uses another. Default is slot 1 only. Add a slot here only after setting that private channel up on the gateway and member radios, and remove it from fallback slots.",
+          "transport_channels": "Bodies/groups are assigned to one of these private slots: several groups share one slot, another set uses another. Default is slot 1 only. Add a slot here only after setting that private channel up on the gateway and member radios, and remove it from fallback slots.",
           "plain_channel_relay": "Plain text from any Meshtastic app is filed by channel and relayed back on the same slot (slot 7 = eighth channel). Public is filed public and not relayed back. Plain text on a locked channel stays plain, never a locked group message."
         }
       }
@@ -88,7 +88,7 @@
       "name": "Add group member"
     },
     "create_group": {
-      "description": "Create a locked department/group. Admin only.",
+      "description": "Create a locked group. Admin only.",
       "fields": {
         "name": {
           "name": "Group name"
@@ -203,6 +203,27 @@
       "fields": {
         "body_id": {
           "name": "Body id"
+        }
+      }
+    },
+    "admin_break_glass_join": {
+      "name": "Join Public Access chat (admin, logged)",
+      "description": "Admin joins a Public Access private/group chat only with a reason members see. Logged, key rotates first so only future messages open. Admin only.",
+      "fields": {
+        "group_tag": {
+          "name": "Group tag"
+        },
+        "reason": {
+          "name": "Reason members will see"
+        }
+      }
+    },
+    "admin_break_glass_leave": {
+      "name": "Leave Public Access chat (admin)",
+      "description": "Admin leaves a break-glass join; members see a notice and the key rotates again. Admin only.",
+      "fields": {
+        "group_tag": {
+          "name": "Group tag"
         }
       }
     }
