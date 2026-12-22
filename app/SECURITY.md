@@ -19,6 +19,14 @@
   notifications, foreground service, wake lock, boot receiver.
   Cleartext is allowed for typed local node/Home Assistant
   addresses on the home network; map tiles use HTTPS.
+- Admin/head setup over mesh: the admin screen appears only when
+  a role is bound server-side to the signed-in Public Access
+  account (one-time claim code claimed in the app). The app mirrors
+  the signed reply/sync role; the server re-checks proof, binding,
+  and scope on every op. Shown-once bundles/claim codes live in
+  memory only, are stripped from the stored admin reply, and are
+  never serialized or logged. No HA password is ever asked for or
+  sent; setup travels over the mesh only.
 - Honest limit: this is a public repo, so the source is readable.
   Obfuscation only slows reading the built APK; it does not hide
   the design. Security rests on the keys, not on hidden code.

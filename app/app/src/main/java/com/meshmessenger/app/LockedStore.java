@@ -100,6 +100,19 @@ public final class LockedStore {
     // locked book changed (filed / key updated / notice), so the
     // caller can refresh the screen and notify.
     public synchronized boolean onEnvelope(String text) {
+        if (text != null && text.startsWith("MLGRC1:")) {
+            Logic.Receipt receipt = Logic.verifyReceipt(
+                    text, this.book.serverPublicKey);
+            // Verified receipt marks only the exact message its
+            // ref names (tagHex:memberId:messageId); a receipt
+            // for anything else changes nothing.
+            if (receipt != null
+                    && this.book.applyVerifiedReceipt(receipt)) {
+                save();
+                return true;
+            }
+            return false;
+        }
         if (text != null && text.startsWith(PublicAccess.PREFIX)) {
             boolean changed = PublicAccess.onFrame(this.book, text);
             if (changed) {

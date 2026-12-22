@@ -904,6 +904,368 @@ public final class UnitChecks {
                         "hi ", 3, 3, Logic.shortcodeForEmoji("😀"),
                         608)));
 
+        // Reactions + quotes.
+        String ref = Logic.messageRef("channel:0", 0xA1B2C3D4,
+                1700000000L);
+        check("message ref valid", Logic.validMessageRef(ref)
+                && !Logic.validMessageRef("bad ref!")
+                && !Logic.validMessageRef(""));
+        check("reaction encode forms agree",
+                ("[rx:" + ref + ":thumbsup]").equals(
+                        Logic.reactionText(ref, "👍"))
+                && Logic.reactionText(ref, ":thumbsup:").equals(
+                        Logic.reactionText(ref, "thumbsup"))
+                && Logic.reactionText(ref, "🦄") == null
+                && Logic.reactionText("bad ref", "👍") == null);
+        Logic.Reaction rx = Logic.parseReaction(
+                Logic.reactionText(ref, "❤️"));
+        check("reaction parse + display",
+                rx != null && rx.ref.equals(ref)
+                && "heart".equals(rx.code) && "❤️".equals(rx.emoji)
+                && "Bob reacted ❤️".equals(
+                        Logic.reactionDisplayText("Bob",
+                                Logic.reactionText(ref, "❤️")))
+                && Logic.parseReaction("just words") == null
+                && Logic.parseReaction("[rx:" + ref + ":nope]") == null);
+        check("reaction clear + summary",
+                Logic.parseReaction(Logic.reactionText(ref, ""))
+                        .cleared
+                && "👍×2 ❤️".equals(Logic.summarizeReactions(
+                        Arrays.asList(
+                                Logic.reactionText(ref, "👍"),
+                                Logic.reactionText(ref, "👍"),
+                                Logic.reactionText(ref, "❤️"),
+                                Logic.reactionText(ref, ""),
+                                Logic.reactionText("other:1:2", "🔥")),
+                        ref)));
+        String quote = Logic.quoteText(ref, "bridge: out ] now",
+                "copy that :thumbsup:", 200);
+        Logic.Quote parsedQuote = Logic.parseQuote(quote);
+        check("quote roundtrip with colon ref + bracket snippet",
+                parsedQuote != null && parsedQuote.ref.equals(ref)
+                && "bridge: out ] now".equals(parsedQuote.snippet)
+                && "copy that :thumbsup:".equals(parsedQuote.body)
+                && Logic.quoteDisplayText(quote).contains("👍")
+                && Logic.quoteDisplayText(quote)
+                        .contains("bridge: out ] now"));
+        StringBuilder longSnippet = new StringBuilder();
+        for (int i = 0; i < 80; i++) {
+            longSnippet.append('s');
+        }
+        String shrunk = Logic.quoteText(ref, longSnippet.toString(),
+                "short body", 60);
+        check("quote snippet shrinks, body never truncates",
+                shrunk != null && Logic.utf8Bytes(shrunk) <= 60
+                && Logic.parseQuote(shrunk).body.equals("short body")
+                && Logic.quoteText(ref, "x", longSnippet.toString(),
+                        40) == null
+                && Logic.parseQuote("[q:" + ref + "] ") == null);
+        check("display text one call",
+                "hi 😀".equals(Logic.displayTextForMessage("hi :smile:"))
+                && Logic.displayTextForMessage(
+                        Logic.reactionText(ref, "🔥"))
+                        .equals("reacted 🔥"));
+
+        // Local mute set.
+        java.util.Set<String> muted = Logic.parseMuteSet(
+                "Bob, node:123 ,bob,,channel:0");
+        check("mute serialize sorted deduped",
+                "bob,channel:0,node:123".equals(
+                        Logic.serializeMuteSet(muted))
+                && Logic.normalizeMuteKey("  Alice   Smith ")
+                        .equals("alice smith")
+                && Logic.normalizeMuteKey("a,b").isEmpty());
+        check("mute toggle + any-key match",
+                Logic.withMuteToggled(muted, "Carol")
+                        .contains("carol")
+                && !Logic.withMuteToggled(muted, "bob")
+                        .contains("bob")
+                && muted.contains("bob")
+                && Logic.isMuted(muted, "nobody", "BOB")
+                && !Logic.isMuted(muted, "nobody"));
+        check("mute filter keeps order + keyless",
+                Logic.filterUnmuted(
+                        Arrays.asList("Bob", "Carol", null, "bob"),
+                        muted, name -> name)
+                        .equals(Arrays.asList("Carol")));
+
+        // QR invite / bundle text.
+        String inviteQr = Logic.qrInviteText("invite-code-123");
+        String[] qrError = {""};
+        Logic.QrText parsedQr = Logic.parseQrText(inviteQr, qrError);
+        check("qr invite roundtrip",
+                inviteQr.startsWith("MLGQR1:invite:")
+                && parsedQr != null
+                && "invite".equals(parsedQr.kind)
+                && "invite-code-123".equals(parsedQr.payload)
+                && qrError[0].isEmpty()
+                && Logic.isQrText(inviteQr));
+        String bundleJson = "{\"format\":\"mlg2-provisioning\"}";
+        Logic.QrText parsedBundleQr = Logic.parseQrText(
+                Logic.qrBundleText(bundleJson));
+        check("qr bundle roundtrip",
+                parsedBundleQr != null
+                && "bundle".equals(parsedBundleQr.kind)
+                && bundleJson.equals(parsedBundleQr.payload));
+        String tamperedQr = inviteQr.substring(0,
+                inviteQr.length() - 1)
+                + (inviteQr.endsWith("0") ? "1" : "0");
+        check("qr checksum catches tamper",
+                Logic.parseQrText(tamperedQr, qrError) == null
+                && !qrError[0].isEmpty()
+                && Logic.parseQrText("MLGQR1:other:abc:12345678")
+                        == null
+                && Logic.qrText("invite", "") == null
+                && Logic.qrText("nope", "x") == null);
+        StringBuilder bigPayload = new StringBuilder();
+        for (int i = 0; i < Logic.QR_MAX_PAYLOAD_BYTES + 1; i++) {
+            bigPayload.append('x');
+        }
+        check("qr payload cap",
+                Logic.qrInviteText(bigPayload.toString()) == null);
+
+        // SOS text.
+        String sos = Logic.sosText("Kris", "truck stuck",
+                49.182806d, -57.415366d, Logic.LOCATION_APPROXIMATE,
+                1700000000L, "sos1");
+        Logic.Sos parsedSos = Logic.parseSos(sos);
+        check("sos build + parse",
+                sos.startsWith("SOS: Kris: truck stuck")
+                && parsedSos != null
+                && "Kris".equals(parsedSos.name)
+                && "truck stuck".equals(parsedSos.body)
+                && parsedSos.hasLocation
+                && Math.abs(parsedSos.lat - 49.18d) < 0.001d
+                && "sos1".equals(parsedSos.id)
+                && parsedSos.epochSeconds == 1700000000L
+                && Logic.sosDisplayText(sos).contains("🆘")
+                && Logic.sosDisplayText(sos).contains("Kris"));
+        check("sos no fix no location, cap honoured",
+                !Logic.parseSos(Logic.sosText("Kris", "help",
+                        0, 0, Logic.LOCATION_EXACT, 0, ""))
+                        .hasLocation
+                && Logic.sosTextWithinLimit("Kris", "help",
+                        49.18d, -57.42d, Logic.LOCATION_EXACT,
+                        1700000000L, "sos1", 200) != null
+                && Logic.sosTextWithinLimit("Kris", "help",
+                        49.18d, -57.42d, Logic.LOCATION_EXACT,
+                        1700000000L, "sos1", 20) == null
+                && Logic.parseSos("EMERGENCY: hi") == null
+                && !Logic.isSosText("sos help"));
+
+        // Safety timer state.
+        Logic.SafetyTimer timer = new Logic.SafetyTimer();
+        long t0 = 1700000000000L;
+        check("safety timer rejects bad durations",
+                !timer.start(t0, 30000L)
+                && !timer.start(t0, Logic.SAFETY_MAX_MS + 1)
+                && "off".equals(timer.state(t0))
+                && !timer.checkIn(t0));
+        check("safety timer running due-soon overdue",
+                timer.start(t0, 2L * 3600000L)
+                && "running".equals(timer.state(t0))
+                && timer.remainingMs(t0) == 2L * 3600000L
+                && "due-soon".equals(timer.state(
+                        t0 + 2L * 3600000L - 240000L))
+                && "overdue".equals(timer.state(
+                        t0 + 2L * 3600000L))
+                && timer.label(t0).contains("2 h"));
+        check("safety timer alerts once, check-in resets",
+                timer.markAlertedIfOverdue(t0 + 2L * 3600000L)
+                && !timer.markAlertedIfOverdue(
+                        t0 + 2L * 3600000L + 60000L)
+                && timer.checkIn(t0 + 2L * 3600000L)
+                && "running".equals(
+                        timer.state(t0 + 2L * 3600000L)));
+        Logic.SafetyTimer restored = Logic.parseSafetyTimer(
+                timer.serialize());
+        check("safety timer serialize roundtrip",
+                restored.isActive()
+                && restored.deadlineMs() == timer.deadlineMs()
+                && restored.durationMs() == timer.durationMs()
+                && !Logic.parseSafetyTimer("garbage").isActive()
+                && !Logic.parseSafetyTimer("").isActive());
+        timer.cancel();
+        check("safety timer cancel",
+                !timer.isActive() && timer.serialize().isEmpty());
+
+        // Offline map tile list math.
+        long tileCount = Logic.offlineTileCount(
+                49.18d, -57.42d, 12, 12, 5.0d);
+        java.util.List<Logic.Tile> tiles = Logic.offlineTiles(
+                49.18d, -57.42d, 12, 12, 5.0d);
+        Logic.Tile centre = new Logic.Tile(12,
+                Logic.tileX(-57.42d, 12), Logic.tileY(49.18d, 12));
+        check("offline tiles count matches list, centre included",
+                tileCount > 0 && tiles != null
+                && tiles.size() == tileCount
+                && tiles.contains(centre));
+        check("offline tiles zoom range adds up",
+                Logic.offlineTileCount(49.18d, -57.42d, 10, 12, 5.0d)
+                        == Logic.offlineTileCount(
+                                49.18d, -57.42d, 10, 10, 5.0d)
+                        + Logic.offlineTileCount(
+                                49.18d, -57.42d, 11, 11, 5.0d)
+                        + tileCount
+                && Logic.offlineTileCount(49.18d, -57.42d, 12, 10,
+                        5.0d) == Logic.offlineTileCount(
+                                49.18d, -57.42d, 10, 12, 5.0d));
+        check("offline tiles radius + count caps refuse",
+                Logic.offlineTileCount(49.18d, -57.42d, 12, 12,
+                        Logic.MAX_OFFLINE_RADIUS_KM + 1) == -1
+                && Logic.offlineTiles(49.18d, -57.42d, 12, 12,
+                        101.0d) == null
+                && Logic.offlineTiles(49.18d, -57.42d, 12, 12,
+                        5.0d, 2) == null
+                && Logic.offlineTileCount(91.0d, 0, 12, 12, 5.0d)
+                        == -1
+                && Logic.offlineTileCount(49.18d, -57.42d, 12, 12,
+                        0) == -1);
+        java.util.List<Logic.Tile> wrapped = Logic.offlineTiles(
+                49.18d, 179.95d, 10, 10, 20.0d, 5000);
+        boolean wraps = false;
+        if (wrapped != null) {
+            for (Logic.Tile tile : wrapped) {
+                if (tile.x == 0 || tile.x == (1 << 10) - 1) {
+                    wraps = true;
+                }
+            }
+        }
+        check("offline tiles cross antimeridian",
+                wrapped != null && wraps
+                && wrapped.size() == Logic.offlineTileCount(
+                        49.18d, 179.95d, 10, 10, 20.0d));
+        check("tile url + byte estimate labels",
+                ("https://tiles.example/12/" + centre.x + "/"
+                        + centre.y + ".png").equals(Logic.tileUrl(
+                                "https://tiles.example/{z}/{x}/{y}.png",
+                                centre))
+                && Logic.tileUrl("https://x/{z}/{x}.png", centre)
+                        == null
+                && Logic.estimateOfflineBytes(100, 15000) == 1500000L
+                && "1.4 MB".equals(Logic.formatByteSize(1500000L))
+                && "512 B".equals(Logic.formatByteSize(512)));
+
+        // Catch-up merge dedupe (generic).
+        check("catch-up merge dedupes by key, order kept",
+                Logic.mergeCatchUp(
+                        Arrays.asList("a:1", "b:2"),
+                        Arrays.asList("b:2", "c:3", "c:3", "d:4"),
+                        line -> line)
+                        .equals(Arrays.asList(
+                                "a:1", "b:2", "c:3", "d:4"))
+                && Logic.mergeCatchUp(
+                        Arrays.asList("x"), Arrays.asList("y", "y"),
+                        line -> null).size() == 3);
+
+        // Signed receipt verify (JDK signs in the test only; the
+        // app verifies with Mlg1's pure-Java Ed25519).
+        try {
+            java.security.KeyPair pair = java.security.KeyPairGenerator
+                    .getInstance("Ed25519").generateKeyPair();
+            byte[] encodedPub = pair.getPublic().getEncoded();
+            byte[] rawPub = Arrays.copyOfRange(encodedPub,
+                    encodedPub.length - 32, encodedPub.length);
+            java.security.Signature signer =
+                    java.security.Signature.getInstance("Ed25519");
+            signer.initSign(pair.getPrivate());
+            signer.update(Logic.receiptSignedBody(
+                    ref, "delivered", 1700000000L));
+            String receipt = Logic.buildReceiptText(
+                    ref, "delivered", 1700000000L, signer.sign());
+            Logic.Receipt verified = Logic.verifyReceipt(
+                    receipt, rawPub);
+            check("receipt verify with server key",
+                    receipt != null
+                    && receipt.startsWith("MLGRC1:")
+                    && verified != null
+                    && verified.ref.equals(ref)
+                    && "delivered".equals(verified.status)
+                    && "Delivered ✓ verified".equals(
+                            Logic.receiptLabel(verified, true)));
+            check("receipt tamper + wrong key rejected",
+                    Logic.verifyReceipt(receipt.replace(
+                            "delivered", "read"), rawPub) == null
+                    && Logic.verifyReceipt(receipt,
+                            new byte[32]) == null
+                    && Logic.parseReceipt(receipt) != null
+                    && Logic.parseReceipt("MLGRC1:x:bogus:1:abc")
+                            == null
+                    && Logic.buildReceiptText(ref, "bogus",
+                            1700000000L, new byte[64]) == null);
+        } catch (java.security.GeneralSecurityException e) {
+            throw new AssertionError("receipt test signing: " + e);
+        }
+
+        check("repeat block + sos cooldown kept",
+                Logic.REPEAT_BLOCK_MS == 30000L
+                && Logic.SOS_COOLDOWN_MS == 60000L
+                && Logic.sosDue(0, 1000)
+                && !Logic.sosDue(1000, 30000)
+                && Logic.sosDue(1000, 61000)
+                && Logic.sosWaitMs(1000, 31000) == 30000L
+                && Logic.sosWaitMs(1000, 99999) == 0L);
+
+        // QR encoder matrix basics (byte mode, EC M, mask 0).
+        String inviteText = Logic.qrInviteText("Alice_1");
+        boolean[][] qr = QrEncoder.encode(inviteText);
+        int qrSize = qr == null ? 0 : qr.length;
+        check("qr invite encodes at a sane version",
+                qr != null && qrSize >= 21 && (qrSize - 17) % 4 == 0
+                && QrEncoder.versionFor(
+                        inviteText.getBytes(
+                                java.nio.charset.StandardCharsets.UTF_8)
+                                .length) == (qrSize - 17) / 4);
+        check("qr finder + timing + dark module",
+                qr[0][0] && qr[0][6] && qr[6][0] && qr[6][6]
+                && !qr[1][1] && qr[3][3]
+                && qr[0][qrSize - 1] && qr[qrSize - 1][0]
+                && qr[6][8] && !qr[6][9] && qr[8][6]
+                && qr[qrSize - 8][8]);
+        int format = 0;
+        for (int i = 0; i <= 5; i++) {
+            if (qr[8][i]) format |= 1 << i;
+        }
+        if (qr[8][7]) format |= 1 << 6;
+        if (qr[8][8]) format |= 1 << 7;
+        if (qr[7][8]) format |= 1 << 8;
+        for (int i = 9; i < 15; i++) {
+            if (qr[14 - i][8]) format |= 1 << i;
+        }
+        check("qr format bits say EC M mask 0",
+                format == 0x5412);
+        // First data bits zigzag from the bottom-right corner,
+        // unmasked (mask 0 flips even row+col): mode 0100 then
+        // the 8-bit byte length.
+        int firstBits = 0;
+        int[][] firstCells = {{qrSize - 1, qrSize - 1},
+                {qrSize - 1, qrSize - 2}, {qrSize - 2, qrSize - 1},
+                {qrSize - 2, qrSize - 2}, {qrSize - 3, qrSize - 1},
+                {qrSize - 3, qrSize - 2}, {qrSize - 4, qrSize - 1},
+                {qrSize - 4, qrSize - 2}, {qrSize - 5, qrSize - 1},
+                {qrSize - 5, qrSize - 2}, {qrSize - 6, qrSize - 1},
+                {qrSize - 6, qrSize - 2}};
+        for (int[] cell : firstCells) {
+            boolean dark = qr[cell[0]][cell[1]];
+            if ((cell[0] + cell[1]) % 2 == 0) {
+                dark = !dark;
+            }
+            firstBits = (firstBits << 1) | (dark ? 1 : 0);
+        }
+        check("qr data starts byte mode + length",
+                (firstBits >> 8) == 0x4
+                && (firstBits & 0xff) == inviteText.getBytes(
+                        java.nio.charset.StandardCharsets.UTF_8)
+                        .length);
+        check("qr capacity cap is honest",
+                QrEncoder.maxPayloadBytes() == 213
+                && QrEncoder.encode("x".repeat(213)) != null
+                && QrEncoder.encode("x".repeat(214)) == null
+                && QrEncoder.encode("") == null
+                && QrEncoder.encode(null) == null
+                && !java.util.Arrays.deepEquals(
+                        QrEncoder.encode("Alice_1"),
+                        QrEncoder.encode("Bob_22")));
         System.out.println("ALL " + passed + " UNIT CHECKS PASSED");
     }
 

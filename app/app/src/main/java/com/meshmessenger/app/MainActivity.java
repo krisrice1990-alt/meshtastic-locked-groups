@@ -70,6 +70,24 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
     private Button stopButton;
     private Switcher switcher;
     private String selectedLockedTag = "";
+    private String lastPlainSentKey = "";
+    private long lastPlainSentAt = 0;
+    // Outbox timer: retry waiting locked/public frames every
+    // 30 s while this activity is alive, so a pending message
+    // does not sit waiting for the next mesh event.
+    private final Handler outboxHandler =
+            new Handler(Looper.getMainLooper());
+    private final Runnable outboxTick = new Runnable() {
+        @Override public void run() {
+            flushLockedPending();
+            outboxHandler.postDelayed(this, 30000L);
+        }
+    };
+    private long lastSosSentAtMs = 0;
+    private boolean sosFetchRunning = false;
+    private int pendingSosDecimals = Logic.LOCATION_EXACT;
+    private TextView pendingSosStatus;
+    private String scannedInviteUsername = "";
     private EditText lockedComposer;
     private String lockedComposerDraft = "";
     private int lockedSeenCount = -1;
@@ -112,6 +130,7 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
     private TextView gatewayRowView;
     private String conversationSearch = "";
     private String conversationSignature = "";
+    private String meshAdminSeen = "";
 
     public int dp(int i) {
         return (int) (i * getResources().getDisplayMetrics().density);
@@ -161,6 +180,8 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
         // The only first-run question is the username people will see.
         this.switcher.start();
         ensureService();
+        this.outboxHandler.removeCallbacks(this.outboxTick);
+        this.outboxHandler.postDelayed(this.outboxTick, 30000L);
         if (this.engine.username().isEmpty()) {
             showUsername();
         } else if ("device".equals(this.restoredScreen)) {
@@ -231,6 +252,17 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
     @Override // android.app.Activity
     public void onRequestPermissionsResult(int i, String[] strArr, int[] iArr) {
         super.onRequestPermissionsResult(i, strArr, iArr);
+        if (i == 44) {
+            // SOS location: granted -> fetch then send; denied ->
+            // offer sending without location, never fake one.
+            if (hasLocationPermission()) {
+                fetchSosLocation();
+            } else {
+                offerSosWithoutLocation(
+                        "Location permission was not allowed.");
+            }
+            return;
+        }
         if (i == 41) {
             // Location attach tap: granted -> get one fix for that
             // composer; denied -> attach nothing, send nothing.
@@ -270,6 +302,7 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
 
     @Override // android.app.Activity
     protected void onDestroy() {
+        this.outboxHandler.removeCallbacks(this.outboxTick);
         this.engine.removeListener(this);
         this.direct.removeListener(this);
         if (isFinishing()) {
@@ -301,6 +334,12 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                         this.lockedComposer.getText().toString();
             }
             showLockedGroups();
+        } else if ("meshadmin".equals(this.screen)) {
+            LockedBook adminBook = LockedStore.get(this).book();
+            if (!meshAdminSignature(adminBook)
+                    .equals(this.meshAdminSeen)) {
+                showMeshAdmin();
+            }
         } else if ("chat".equals(this.screen)) {
             refreshChat(true);
         } else if ("settings".equals(this.screen)) {
@@ -425,6 +464,51 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
         button.setMinHeight(dp(52));
         button.setPadding(dp(16), dp(12), dp(16), dp(12));
         return button;
+    }
+
+    // Deleting a chat or deleting/removing a person always asks
+    // TWICE: two separate dialogs, the second one clear it is
+    // permanent. Cancel at either step deletes nothing; the
+    // action only runs after the second confirm.
+    private void confirmTwice(String firstTitle, String firstMessage,
+            String firstPositive, final String secondTitle,
+            final String secondMessage, final String secondPositive,
+            final Runnable action) {
+        new AlertDialog.Builder(this)
+                .setTitle(firstTitle)
+                .setMessage(firstMessage)
+                .setPositiveButton(firstPositive,
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                            @Override public void onClick(
+                                    android.content.DialogInterface d,
+                                    int which) {
+                                new AlertDialog.Builder(
+                                        MainActivity.this)
+                                        .setTitle(secondTitle)
+                                        .setMessage(secondMessage
+                                                + "\n\nThis is permanent"
+                                                + " and cannot be"
+                                                + " undone.")
+                                        .setPositiveButton(secondPositive,
+                                                new android.content
+                                                        .DialogInterface
+                                                        .OnClickListener() {
+                                                    @Override
+                                                    public void onClick(
+                                                            android.content
+                                                                    .DialogInterface
+                                                                    d2,
+                                                            int which2) {
+                                                        action.run();
+                                                    }
+                                                })
+                                        .setNegativeButton("Cancel", null)
+                                        .show();
+                            }
+                        })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private Button plainButton(String str) {
@@ -1305,6 +1389,105 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
         zp2.leftMargin = dp(8);
         controls.addView(zoomIn, zp2);
         root.addView(controls);
+        final TextView mapDownloadStatus = label("", 14, MUTED,
+                false);
+        mapDownloadStatus.setPadding(dp(12), dp(2), dp(12), dp(6));
+        Button downloadMap = plainButton(
+                "Download this map area for offline (at home)");
+        downloadMap.setMinHeight(dp(56));
+        downloadMap.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (MainActivity.this.mapView == null) {
+                    mapDownloadStatus.setText(
+                            "Map is not ready yet.");
+                    return;
+                }
+                final NodeMapView.DownloadPlan plan =
+                        MainActivity.this.mapView.downloadPlan();
+                if (plan.overCap) {
+                    mapDownloadStatus.setText(plan.status);
+                    Toast.makeText(MainActivity.this, plan.status,
+                            1).show();
+                    return;
+                }
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Download map area?")
+                        .setMessage(plan.status
+                                + " Tiles come from OpenStreetMap "
+                                + "over the internet \u2014 do this "
+                                + "at home, not on the mesh.")
+                        .setPositiveButton("Download",
+                                new android.content.DialogInterface
+                                        .OnClickListener() {
+                            @Override public void onClick(
+                                    android.content.DialogInterface d,
+                                    int w) {
+                                mapDownloadStatus.setText(
+                                        "Downloading map tiles\u2026");
+                                MainActivity.this.mapView
+                                        .downloadArea(
+                                        new NodeMapView
+                                                .DownloadCallback() {
+                                    @Override public void onProgress(
+                                            int done, int failed,
+                                            int cached, int total) {
+                                        mapDownloadStatus.setText(
+                                                "Downloading map "
+                                                + "tiles: "
+                                                + (done + failed
+                                                        + cached)
+                                                + " / " + total
+                                                + " (" + done
+                                                + " new, " + cached
+                                                + " cached, "
+                                                + failed
+                                                + " failed)\u2026");
+                                    }
+                                    @Override public void onComplete(
+                                            int done, int failed,
+                                            int cached, int total) {
+                                        String text = failed == 0
+                                                ? "Map area downloaded: "
+                                                        + total
+                                                        + " tiles ("
+                                                        + done
+                                                        + " new, "
+                                                        + cached
+                                                        + " already "
+                                                        + "cached). "
+                                                        + "Ready "
+                                                        + "offline."
+                                                : "Map download "
+                                                        + "incomplete: "
+                                                        + done
+                                                        + " new, "
+                                                        + cached
+                                                        + " cached, "
+                                                        + failed
+                                                        + " of "
+                                                        + total
+                                                        + " failed. "
+                                                        + "The area "
+                                                        + "is NOT "
+                                                        + "complete "
+                                                        + "\u2014 try "
+                                                        + "again at "
+                                                        + "home.";
+                                        mapDownloadStatus.setText(
+                                                text);
+                                        Toast.makeText(
+                                                MainActivity.this,
+                                                text, 1).show();
+                                    }
+                                });
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            }
+        });
+        root.addView(downloadMap);
+        root.addView(mapDownloadStatus);
 
         NodeMapView map = new NodeMapView(this);
         this.mapView = map;
@@ -1833,6 +2016,12 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                 row.setOrientation(0);
                 row.setGravity(16);
                 row.setPadding(dp(12), dp(11), dp(12), dp(11));
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View view) {
+                        MainActivity.this.selectedLockedTag = locked.tagHex;
+                        MainActivity.this.showLockedGroups();
+                    }
+                });
                 row.setBackground(roundedStroke(SURFACE, 18, BORDER));
                 row.setClickable(true);
                 row.setFocusable(true);
@@ -2087,6 +2276,18 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
             Toast.makeText(this, "Too long. Radio messages are " + maxBytes() + " bytes max, name included.", 1).show();
             return;
         }
+        // Only emergencies may send multiple times.
+        String repeatKey = selectedConversation() + "|" + strTrim;
+        long nowMs = System.currentTimeMillis();
+        if (!composerIsEmergency(strTrim)
+                && repeatKey.equals(this.lastPlainSentKey)
+                && nowMs - this.lastPlainSentAt < Logic.REPEAT_BLOCK_MS) {
+            Toast.makeText(this, "Already sent that exact message. "
+                    + "Only emergencies can repeat.", 1).show();
+            return;
+        }
+        this.lastPlainSentKey = repeatKey;
+        this.lastPlainSentAt = nowMs;
         this.composer.setText("");
         if (!this.switcher.send(strTrim)) {
             Toast.makeText(this, "Waiting for a connection — your message will send once connected.", 1).show();
@@ -2711,17 +2912,40 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                 .show();
     }
 
+    private interface LocationCallback {
+        void onFix(Location location);
+        void onFail(String message);
+    }
+
     private void fetchLocationForPending() {
         final EditText composer = this.pendingLocationComposer;
         final int limit = this.pendingLocationLimit;
-        if (composer == null || this.locationFetchRunning) {
+        if (composer == null) {
+            return;
+        }
+        fetchLocation(new LocationCallback() {
+            @Override public void onFix(Location location) {
+                applyLocationFix(composer, limit, location);
+            }
+            @Override public void onFail(String message) {
+                locationAttachFailed(message
+                        + " Nothing was attached or sent.");
+            }
+        });
+    }
+
+    // One location fix, shared by attach and SOS: fresh
+    // last-known, else one current-location request with a
+    // plain timeout. Never invents a position.
+    private void fetchLocation(final LocationCallback callback) {
+        if (this.locationFetchRunning) {
+            callback.onFail("Already getting your location.");
             return;
         }
         LocationManager manager = (LocationManager)
                 getSystemService(Context.LOCATION_SERVICE);
         if (manager == null) {
-            locationAttachFailed("This phone has no location service, "
-                    + "so no location was attached. Nothing was sent.");
+            callback.onFail("This phone has no location service.");
             return;
         }
         boolean gpsOn = false;
@@ -2733,8 +2957,7 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
         } catch (Exception ignored) {
         }
         if (!gpsOn && !networkOn) {
-            locationAttachFailed("Location is turned off on this phone, "
-                    + "so no location was attached. Nothing was sent.");
+            callback.onFail("Location is turned off on this phone.");
             return;
         }
         // A fresh last-known fix is enough; an old one is not
@@ -2755,11 +2978,11 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
         if (last != null && System.currentTimeMillis() - last.getTime()
                 <= 60000L && Logic.validPosition(
                         last.getLatitude(), last.getLongitude())) {
-            applyLocationFix(composer, limit, last);
+            callback.onFix(last);
             return;
         }
         this.locationFetchRunning = true;
-        Toast.makeText(this, "Getting your location…", 0).show();
+        Toast.makeText(this, "Getting your location\u2026", 0).show();
         final Handler handler = new Handler(Looper.getMainLooper());
         if (Build.VERSION.SDK_INT >= 30) {
             final CancellationSignal cancel = new CancellationSignal();
@@ -2770,10 +2993,8 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                         done[0] = true;
                         cancel.cancel();
                         MainActivity.this.locationFetchRunning = false;
-                        MainActivity.this.locationAttachFailed(
-                                "No location fix, so no location was "
-                                + "attached. Nothing was sent. Try "
-                                + "again where the phone can see the sky.");
+                        callback.onFail("No location fix. Try again "
+                                + "where the phone can see the sky.");
                     }
                 }
             }, 15000L);
@@ -2794,21 +3015,20 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                                 }
                                 done[0] = true;
                                 MainActivity.this.locationFetchRunning = false;
-                                if (location == null) {
-                                    MainActivity.this.locationAttachFailed(
-                                            "No location fix, so no location "
-                                            + "was attached. Nothing was sent.");
+                                if (location == null
+                                        || !Logic.validPosition(
+                                                location.getLatitude(),
+                                                location.getLongitude())) {
+                                    callback.onFail("No location fix.");
                                 } else {
-                                    MainActivity.this.applyLocationFix(
-                                            composer, limit, location);
+                                    callback.onFix(location);
                                 }
                             }
                         });
             } catch (SecurityException e) {
                 done[0] = true;
                 this.locationFetchRunning = false;
-                locationAttachFailed("Location permission was not allowed, "
-                        + "so no location was attached. Nothing was sent.");
+                callback.onFail("Location permission was not allowed.");
             }
             return;
         }
@@ -2828,7 +3048,13 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                             .removeUpdates(listenerRef[0]);
                 } catch (Exception ignored) {
                 }
-                MainActivity.this.applyLocationFix(composer, limit, location);
+                if (location == null || !Logic.validPosition(
+                        location.getLatitude(),
+                        location.getLongitude())) {
+                    callback.onFail("No location fix.");
+                } else {
+                    callback.onFix(location);
+                }
             }
             @Override public void onProviderDisabled(String provider) { }
             @Override public void onProviderEnabled(String provider) { }
@@ -2849,10 +3075,8 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                                 .removeUpdates(listenerRef[0]);
                     } catch (Exception ignored) {
                     }
-                    MainActivity.this.locationAttachFailed(
-                            "No location fix, so no location was attached. "
-                            + "Nothing was sent. Try again where the "
-                            + "phone can see the sky.");
+                    callback.onFail("No location fix. Try again "
+                            + "where the phone can see the sky.");
                 }
             }
         }, 15000L);
@@ -2864,8 +3088,7 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
         } catch (SecurityException e) {
             done[0] = true;
             this.locationFetchRunning = false;
-            locationAttachFailed("Location permission was not allowed, "
-                    + "so no location was attached. Nothing was sent.");
+            callback.onFail("Location permission was not allowed.");
         }
     }
 
@@ -2905,6 +3128,176 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
     private void locationAttachFailed(String message) {
         this.pendingLocationComposer = null;
         Toast.makeText(this, message, 1).show();
+    }
+
+    // ---- SOS with a real location, or plainly without ----
+    // Uses the own node's reported position when the radio has
+    // one; otherwise asks exact/approximate/area and fetches a
+    // phone fix. Never sends a made-up 0,0. Taps coalesce:
+    // one SOS per minute from this phone.
+    private void sosTapped(final LockedBook book,
+                           final TextView status) {
+        long nowMs = System.currentTimeMillis();
+        if (!Logic.sosDue(this.lastSosSentAtMs, nowMs)) {
+            long waitSec = (Logic.sosWaitMs(
+                    this.lastSosSentAtMs, nowMs) + 999L) / 1000L;
+            status.setText("SOS already sent. Wait " + waitSec
+                    + "s before sending another \u2014 not sent again.");
+            return;
+        }
+        if (this.sosFetchRunning) {
+            status.setText("Already getting your location for "
+                    + "the SOS \u2014 not sent twice.");
+            return;
+        }
+        this.pendingSosStatus = status;
+        final double[] self = selfNodePosition();
+        new AlertDialog.Builder(this)
+                .setTitle("Send SOS?")
+                .setMessage("SOS goes plain on the emergency "
+                        + "channel. It is not 911 and delivery is "
+                        + "never guaranteed."
+                        + (self != null
+                                ? " Your node's position will be "
+                                        + "included at the precision "
+                                        + "you pick."
+                                : " Your phone location will be "
+                                        + "fetched at the precision "
+                                        + "you pick."))
+                .setItems(new String[]{
+                        "Send SOS, exact location",
+                        "Send SOS, approximate (about 1 km)",
+                        "Send SOS, area only (about 11 km)",
+                        "Send SOS without location"},
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d,
+                            int which) {
+                        if (which == 3) {
+                            sendSos(book, status, Double.NaN,
+                                    Double.NaN, -1);
+                            return;
+                        }
+                        MainActivity.this.pendingSosDecimals =
+                                which == 1
+                                        ? Logic.LOCATION_APPROXIMATE
+                                        : which == 2
+                                                ? Logic.LOCATION_AREA
+                                                : Logic.LOCATION_EXACT;
+                        if (self != null) {
+                            sendSos(book, status, self[0], self[1],
+                                    MainActivity.this
+                                            .pendingSosDecimals);
+                        } else if (!hasLocationPermission()) {
+                            requestPermissions(new String[]{
+                                    "android.permission.ACCESS_FINE_LOCATION",
+                                    "android.permission.ACCESS_COARSE_LOCATION"},
+                                    44);
+                        } else {
+                            fetchSosLocation();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private double[] selfNodePosition() {
+        for (Engine.Person person : this.direct.mapNodes()) {
+            if (person.isSelf && person.hasPosition
+                    && Logic.validPosition(person.latitude,
+                            person.longitude)) {
+                return new double[]{person.latitude,
+                        person.longitude};
+            }
+        }
+        return null;
+    }
+
+    private void fetchSosLocation() {
+        final TextView status = this.pendingSosStatus;
+        this.sosFetchRunning = true;
+        fetchLocation(new LocationCallback() {
+            @Override public void onFix(Location location) {
+                MainActivity.this.sosFetchRunning = false;
+                LockedStore store = LockedStore.get(
+                        MainActivity.this);
+                sendSos(store.book(), status,
+                        location.getLatitude(),
+                        location.getLongitude(),
+                        MainActivity.this.pendingSosDecimals);
+            }
+            @Override public void onFail(String message) {
+                MainActivity.this.sosFetchRunning = false;
+                offerSosWithoutLocation(message);
+            }
+        });
+    }
+
+    private void offerSosWithoutLocation(String reason) {
+        final TextView status = this.pendingSosStatus;
+        new AlertDialog.Builder(this)
+                .setTitle("No location for SOS")
+                .setMessage(reason + " No location will be made "
+                        + "up. Send the SOS without location?")
+                .setPositiveButton("Send without location",
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d,
+                            int w) {
+                        LockedStore store = LockedStore.get(
+                                MainActivity.this);
+                        sendSos(store.book(), status, Double.NaN,
+                                Double.NaN, -1);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void sendSos(LockedBook book, TextView status,
+                         double lat, double lon, int decimals) {
+        long nowMs = System.currentTimeMillis();
+        if (!Logic.sosDue(this.lastSosSentAtMs, nowMs)) {
+            if (status != null) {
+                status.setText("SOS already sent \u2014 not sent "
+                        + "again so soon.");
+            }
+            return;
+        }
+        boolean hasFix = decimals >= 0
+                && Logic.validPosition(lat, lon);
+        String name = book != null
+                && !book.publicUsername.isEmpty()
+                ? book.publicUsername : this.engine.username();
+        String text = Logic.sosTextWithinLimit(name, "need help",
+                hasFix ? lat : Double.NaN,
+                hasFix ? lon : Double.NaN,
+                hasFix ? decimals : -1,
+                nowMs / 1000L,
+                "sos" + (nowMs / 1000L), 200);
+        if (text == null) {
+            if (status != null) {
+                status.setText("SOS was too long to send. "
+                        + "Nothing was sent.");
+            }
+            return;
+        }
+        this.direct.send(text, Logic.EMERGENCY_CONVERSATION);
+        this.lastSosSentAtMs = nowMs;
+        if (status != null) {
+            status.setText(hasFix
+                    ? "SOS sent on emergency channel with "
+                            + (decimals == Logic.LOCATION_AREA
+                                    ? "area" : decimals
+                                            == Logic.LOCATION_APPROXIMATE
+                                            ? "approximate" : "exact")
+                            + " location."
+                    : "SOS sent on emergency channel without "
+                            + "location.");
+        }
     }
 
     // Quick emoji row: big tap targets, tap inserts at the
@@ -3004,6 +3397,106 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
         }
     }
 
+
+
+    // ---- show QR codes (generated on this phone) ----
+    private android.graphics.Bitmap qrBitmap(String text) {
+        boolean[][] modules = QrEncoder.encode(text);
+        if (modules == null) {
+            return null;
+        }
+        int quiet = 4;
+        int scale = Math.max(4, 720 / (modules.length + quiet * 2));
+        int px = (modules.length + quiet * 2) * scale;
+        android.graphics.Bitmap bmp = android.graphics.Bitmap
+                .createBitmap(px, px,
+                        android.graphics.Bitmap.Config.ARGB_8888);
+        bmp.eraseColor(Color.WHITE);
+        android.graphics.Canvas canvas =
+                new android.graphics.Canvas(bmp);
+        android.graphics.Paint paint = new android.graphics.Paint();
+        paint.setColor(Color.BLACK);
+        for (int r = 0; r < modules.length; r++) {
+            for (int c = 0; c < modules.length; c++) {
+                if (modules[r][c]) {
+                    canvas.drawRect((c + quiet) * scale,
+                            (r + quiet) * scale,
+                            (c + quiet + 1) * scale,
+                            (r + quiet + 1) * scale, paint);
+                }
+            }
+        }
+        return bmp;
+    }
+
+    // Shows a QR bitmap when the payload fits one code; when it
+    // honestly does not (a full bundle usually does not), shows
+    // the text with Copy instead of a broken code.
+    private void showQrDialog(String title, final String qrText,
+                              String note) {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(1);
+        layout.setPadding(dp(16), dp(8), dp(16), dp(8));
+        android.graphics.Bitmap bmp = qrText == null ? null
+                : qrBitmap(qrText);
+        if (bmp != null) {
+            ImageView image = new ImageView(this);
+            image.setImageBitmap(bmp);
+            image.setBackgroundColor(Color.WHITE);
+            image.setContentDescription(title + " QR code");
+            image.setAdjustViewBounds(true);
+            layout.addView(image);
+            layout.addView(label(note, 14, MUTED, false));
+        } else {
+            layout.addView(label(note + " It is too large for one "
+                    + "QR code this app can draw (max "
+                    + QrEncoder.maxPayloadBytes() + " bytes), so "
+                    + "copy the text instead.", 14, TEXT, false));
+            TextView text = label(qrText == null ? "" : qrText,
+                    12, TEXT, false);
+            text.setTextIsSelectable(true);
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(text);
+            layout.addView(scroll,
+                    new LinearLayout.LayoutParams(-1, dp(220)));
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(layout)
+                .setPositiveButton("Copy text",
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d,
+                            int w) {
+                        ClipboardManager cm = (ClipboardManager)
+                                getSystemService(
+                                        Context.CLIPBOARD_SERVICE);
+                        if (cm != null && qrText != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText(
+                                    "Mesh Messenger QR text",
+                                    qrText));
+                            Toast.makeText(MainActivity.this,
+                                    "Copied.", 0).show();
+                        }
+                    }
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private void showInviteQr(LockedBook book) {
+        String username = !book.publicUsername.isEmpty()
+                ? book.publicUsername : this.engine.username();
+        if (username.isEmpty()) {
+            Toast.makeText(this, "Set a username first.",
+                    1).show();
+            return;
+        }
+        showQrDialog("My invite QR",
+                Logic.qrInviteText(username),
+                "Scan this to add " + username + ".");
+    }
 
     // Policy: same words as POLICY.md and the setup web page.
     private void showPolicy() {
@@ -3310,7 +3803,8 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                 });
                 card.addView(block);
             }
-            final EditText addField = field("Their username", "", false);
+            final EditText addField = field("Their username",
+                    this.scannedInviteUsername, false);
             card.addView(addField);
             Button add = primaryButton("Add by username");
             add.setMinHeight(dp(64));
@@ -3355,6 +3849,133 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                 }
             });
             card.addView(createGroup);
+            // SOS / safety / location / HA command / QR.
+            Button sos = plainButton("SOS \u2014 send on emergency channel (not 911)");
+            sos.setTextColor(DANGER);
+            sos.setMinHeight(dp(64));
+            sos.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    sosTapped(book, status);
+                }
+            });
+            card.addView(sos);
+            Button safety = plainButton("Safety check-in (1 hour timer)");
+            safety.setMinHeight(dp(56));
+            safety.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    queuePublicOp(book, store, "safety_checkin",
+                            "\"interval_seconds\":3600", status);
+                }
+            });
+            card.addView(safety);
+            Button locPoll = plainButton("Who was last seen? (location poll)");
+            locPoll.setMinHeight(dp(56));
+            locPoll.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    queuePublicOp(book, store, "loc_poll", "", status);
+                }
+            });
+            card.addView(locPoll);
+            Button haCmd = plainButton("Home Assistant command (admin only)");
+            haCmd.setMinHeight(dp(56));
+            haCmd.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    final EditText field = field(
+                            "ha:light.turn_on:light.kitchen", "", false);
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("HA command")
+                            .setMessage("Allowlisted only. No shell, "
+                                    + "locks or alarms. Admin-listed "
+                                    + "accounts only.")
+                            .setView(field)
+                            .setPositiveButton("Send over mesh",
+                                    new android.content.DialogInterface
+                                            .OnClickListener() {
+                                @Override public void onClick(
+                                        android.content.DialogInterface d,
+                                        int w) {
+                                    queuePublicOp(book, store,
+                                            "ha_command",
+                                            "\"command\":\""
+                                                    + JsonMini.jsonEscape(
+                                                            field.getText()
+                                                                    .toString()
+                                                                    .trim())
+                                                    + "\"", status);
+                                }
+                            })
+                            .setNegativeButton("Cancel", null)
+                            .show();
+                }
+            });
+            card.addView(haCmd);
+            Button qrShow = plainButton("Show my invite QR code");
+            qrShow.setMinHeight(dp(56));
+            qrShow.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    showInviteQr(book);
+                }
+            });
+            card.addView(qrShow);
+            Button qrScan = plainButton("Scan bundle/invite QR code");
+            qrScan.setMinHeight(dp(56));
+            qrScan.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    // Camera is used only for this scan, when tapped.
+                    if (checkSelfPermission(
+                            "android.permission.CAMERA") != 0) {
+                        requestPermissions(new String[]{
+                                "android.permission.CAMERA"}, 42);
+                        status.setText("Camera permission is only "
+                                + "for scanning the QR code. "
+                                + "Tap scan again after allowing.");
+                        return;
+                    }
+                    try {
+                        Intent intent = new Intent(
+                                "com.google.zxing.client.android.SCAN");
+                        intent.putExtra("SCAN_MODE", "QR_CODE_MODE");
+                        startActivityForResult(intent, 43);
+                    } catch (Exception e) {
+                        status.setText("No QR scanner app found. "
+                                + "Paste the bundle/invite text "
+                                + "instead.");
+                    }
+                }
+            });
+            card.addView(qrScan);
+            if (book.meshRole.isEmpty()) {
+                Button claimRole = plainButton(
+                        "Claim admin/head role with a code");
+                claimRole.setMinHeight(dp(56));
+                claimRole.setOnClickListener(
+                        new View.OnClickListener() {
+                    @Override public void onClick(View view) {
+                        showMeshAdmin();
+                    }
+                });
+                card.addView(claimRole);
+            } else {
+                Button adminSetup = primaryButton(
+                        "admin".equals(book.meshRole)
+                                ? "Admin setup over mesh"
+                                : "deputy".equals(book.meshRole)
+                                ? "Deputy setup over mesh "
+                                        + "(own body)"
+                                : "Head setup over mesh "
+                                        + "(own body)");
+                adminSetup.setMinHeight(dp(64));
+                adminSetup.setTextSize(17.0f);
+                adminSetup.setLayoutParams(
+                        new LinearLayout.LayoutParams(-1, -2));
+                adminSetup.setOnClickListener(
+                        new View.OnClickListener() {
+                    @Override public void onClick(View view) {
+                        showMeshAdmin();
+                    }
+                });
+                card.addView(adminSetup);
+            }
             Button logout = plainButton("Log out of Public Access");
             logout.setMinHeight(dp(56));
             logout.setOnClickListener(new View.OnClickListener() {
@@ -3362,6 +3983,11 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                     synchronized (store) {
                         book.publicUsername = "";
                         book.accountSecret = null;
+                        book.meshRole = "";
+                        book.meshRoleBody = "";
+                        book.meshAdminReply = "";
+                        book.meshAdminOnceLabel = "";
+                        book.meshAdminOnceText = "";
                         store.save();
                     }
                     showLockedGroups();
@@ -3373,34 +3999,1286 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
             deleteAccount.setMinHeight(dp(56));
             deleteAccount.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View view) {
-                    new AlertDialog.Builder(MainActivity.this)
-                            .setTitle("Delete my account?")
-                            .setMessage("Your Public Access account, "
-                                    + "its keys, and your private/group "
-                                    + "chats on the network are deleted "
-                                    + "for good. Messages other people "
-                                    + "already received stay on their "
-                                    + "phones. This cannot be undone.")
-                            .setPositiveButton("Delete account",
-                                    new android.content.DialogInterface
-                                            .OnClickListener() {
-                                        @Override public void onClick(
-                                                android.content
-                                                        .DialogInterface d,
-                                                int which) {
-                                            queuePublicOp(book, store,
-                                                    "delete_account", "",
-                                                    status);
-                                        }
-                                    })
-                            .setNegativeButton("Cancel", null)
-                            .show();
+                    confirmTwice("Delete my account?",
+                            "Your Public Access account, its keys, "
+                                    + "and your private/group chats "
+                                    + "on the network are deleted "
+                                    + "for good. Messages other "
+                                    + "people already received stay "
+                                    + "on their phones.",
+                            "Delete account",
+                            "Delete my account for good?",
+                            "Your account and its keys are gone "
+                                    + "and you are removed from "
+                                    + "every private/group chat.",
+                            "Yes, delete for good",
+                            new Runnable() {
+                                @Override public void run() {
+                                    queuePublicOp(book, store,
+                                            "delete_account", "",
+                                            status);
+                                }
+                            });
                 }
             });
             card.addView(deleteAccount);
         }
         card.addView(status);
         return card;
+    }
+
+    // ---- Admin/head setup over mesh ---------------------------------
+    // Entry shows only when a role is bound server-side to this
+    // Public Access account (claim code claimed in the app).  The
+    // server re-checks proof + binding + scope on every op; this
+    // screen holds no authority.  No internet, no HA password.
+    private interface AdminText {
+        void run(String text);
+    }
+
+    private interface AdminTwoText {
+        void run(String first, String second);
+    }
+
+    private interface AdminChoice {
+        void run(int which);
+    }
+
+    private String meshAdminSignature(LockedBook book) {
+        return book.meshRole + "|" + book.meshRoleBody + "|"
+                + book.meshAdminStatus + "|" + book.meshAdminReply
+                + "|" + book.meshAdminOnceText.length();
+    }
+
+    private Button adminButton(LinearLayout parent, String text,
+                               final Runnable action) {
+        Button button = plainButton(text);
+        button.setMinHeight(dp(64));
+        button.setTextSize(16.0f);
+        LinearLayout.LayoutParams params =
+                new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(8);
+        button.setLayoutParams(params);
+        button.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                action.run();
+            }
+        });
+        parent.addView(button);
+        return button;
+    }
+
+    private void confirmOnce(String title, String message,
+                             String positive, final Runnable action) {
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton(positive,
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d,
+                            int which) {
+                        action.run();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void promptAdminText(String title, String hint,
+                                 final AdminText action) {
+        final EditText input = field(hint, "", false);
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(1);
+        layout.setPadding(dp(16), dp(8), dp(16), dp(8));
+        layout.addView(input);
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(layout)
+                .setPositiveButton("Send over mesh",
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d,
+                            int which) {
+                        action.run(input.getText().toString().trim());
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void promptAdminTwo(String title, String hintA,
+                                String hintB,
+                                final AdminTwoText action) {
+        final EditText inputA = field(hintA, "", false);
+        final EditText inputB = field(hintB, "", false);
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(1);
+        layout.setPadding(dp(16), dp(8), dp(16), dp(8));
+        layout.addView(inputA);
+        layout.addView(inputB);
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(layout)
+                .setPositiveButton("Send over mesh",
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d,
+                            int which) {
+                        action.run(
+                                inputA.getText().toString().trim(),
+                                inputB.getText().toString().trim());
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void choiceAdmin(String title, String[] options,
+                             final AdminChoice action) {
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(options,
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d,
+                            int which) {
+                        action.run(which);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private static String adminExtra(String key, String value) {
+        return "\"" + key + "\":\"" + JsonMini.jsonEscape(value)
+                + "\"";
+    }
+
+    private void showMeshAdmin() {
+        this.screen = "meshadmin";
+        final LockedStore store = LockedStore.get(this);
+        final LockedBook book = store.book();
+        this.meshAdminSeen = meshAdminSignature(book);
+        boolean isAdmin = "admin".equals(book.meshRole);
+        boolean isDeputy = "deputy".equals(book.meshRole);
+        LinearLayout root = rootLayout();
+        root.addView(screenHeader(
+                book.meshRole.isEmpty() ? "Claim admin/head role"
+                        : isAdmin ? "Admin setup"
+                        : isDeputy ? "Deputy setup" : "Head setup",
+                "Over the Meshtastic mesh only — no internet"));
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(1);
+        layout.setPadding(dp(16), dp(4), dp(16), dp(20));
+        scroll.addView(layout);
+        root.addView(scroll,
+                new LinearLayout.LayoutParams(-1, 0, 1.0f));
+        final TextView status = label(
+                book.meshAdminStatus.isEmpty()
+                        ? book.publicStatus : book.meshAdminStatus,
+                15, TEXT, false);
+        status.setPadding(0, dp(4), 0, dp(10));
+
+        if (book.meshRole.isEmpty()) {
+            LinearLayout card = card();
+            card.addView(sectionTitle("Claim a role"));
+            card.addView(label(
+                    "A Public Access account alone grants no admin "
+                    + "or head role. The admin (local setup page) "
+                    + "or your head gives you a one-time claim code; "
+                    + "claim it here and the role is bound on the "
+                    + "server to this account. Codes expire in 15 "
+                    + "minutes and work once. No Home Assistant "
+                    + "password ever travels over the mesh.",
+                    15, MUTED, false));
+            final EditText codeField = field(
+                    "Claim code, e.g. ABCD-EFGH-JKLM", "", false);
+            codeField.setMinHeight(dp(64));
+            card.addView(codeField);
+            Button claim = primaryButton("Claim role over mesh");
+            claim.setMinHeight(dp(64));
+            claim.setLayoutParams(
+                    new LinearLayout.LayoutParams(-1, -2));
+            claim.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    String code = codeField.getText().toString().trim();
+                    codeField.setText("");
+                    if (code.isEmpty()) {
+                        status.setText("Type the claim code first.");
+                        return;
+                    }
+                    queuePublicOp(book, store, "admin_claim",
+                            adminExtra("code", code), status);
+                }
+            });
+            card.addView(claim);
+            card.addView(status);
+            layout.addView(card);
+            adminButton(layout, "Back", new Runnable() {
+                @Override public void run() {
+                    showLockedGroups();
+                }
+            });
+            setShellContent(root, "settings");
+            return;
+        }
+
+        LinearLayout top = card();
+        top.addView(sectionTitle(isAdmin ? "Admin — all bodies"
+                : (isDeputy ? "Deputy" : "Head")
+                        + " — your own body only"));
+        top.addView(label(
+                "Signed in as " + book.publicUsername + ". Every "
+                + "action is proof-gated and checked on the server. "
+                + "Lists come in small pages. No message content, "
+                + "passwords, or keys are shown here — except a "
+                + "provisioning bundle or claim code shown once to "
+                + "you when you ask for it.",
+                15, MUTED, false));
+        top.addView(status);
+        layout.addView(top);
+
+        if (!book.meshAdminOnceText.isEmpty()) {
+            LinearLayout once = card();
+            once.addView(sectionTitle("Shown once"));
+            once.addView(label(book.meshAdminOnceLabel, 15, AMBER,
+                    true));
+            TextView onceText = label(book.meshAdminOnceText, 13,
+                    TEXT, false);
+            onceText.setTextIsSelectable(true);
+            onceText.setPadding(0, dp(8), 0, dp(8));
+            once.addView(onceText);
+            adminButton(once, "Copy shown-once text", new Runnable() {
+                @Override public void run() {
+                    ClipboardManager cm = (ClipboardManager)
+                            getSystemService(
+                                    Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText(
+                                "Mesh Messenger shown once",
+                                book.meshAdminOnceText));
+                        Toast.makeText(MainActivity.this, "Copied.",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+            adminButton(once, "Show QR / text", new Runnable() {
+                @Override public void run() {
+                    showQrDialog("Shown once", book.meshAdminOnceText,
+                            book.meshAdminOnceLabel);
+                }
+            });
+            adminButton(once, "Clear shown-once text", new Runnable() {
+                @Override public void run() {
+                    synchronized (store) {
+                        book.meshAdminOnceLabel = "";
+                        book.meshAdminOnceText = "";
+                        store.save();
+                    }
+                    showMeshAdmin();
+                }
+            });
+            layout.addView(once);
+        }
+
+        LinearLayout lists = card();
+        lists.addView(sectionTitle("Look"));
+        adminButton(lists, "Who am I / refresh role", new Runnable() {
+            @Override public void run() {
+                queuePublicOp(book, store, "admin_whoami", "", status);
+            }
+        });
+        adminButton(lists, "Diagnostics (counts only)",
+                new Runnable() {
+            @Override public void run() {
+                queuePublicOp(book, store, "admin_diagnostics", "",
+                        status);
+            }
+        });
+        if (isAdmin) {
+            adminButton(lists, "Bodies waiting for approval",
+                    new Runnable() {
+                @Override public void run() {
+                    queuePublicOp(book, store, "admin_list",
+                            adminExtra("kind", "pending_bodies"),
+                            status);
+                }
+            });
+        }
+        adminButton(lists, isAdmin ? "Bodies" : "My body",
+                new Runnable() {
+            @Override public void run() {
+                queuePublicOp(book, store, "admin_list",
+                        adminExtra("kind", "bodies"), status);
+            }
+        });
+        adminButton(lists, "Chats", new Runnable() {
+            @Override public void run() {
+                queuePublicOp(book, store, "admin_list",
+                        adminExtra("kind", "chats"), status);
+            }
+        });
+        if (isAdmin) {
+            adminButton(lists, "Public Access accounts",
+                    new Runnable() {
+                @Override public void run() {
+                    queuePublicOp(book, store, "admin_list",
+                            adminExtra("kind", "accounts"), status);
+                }
+            });
+            adminButton(lists, "Restore a deleted account",
+                    new Runnable() {
+                @Override public void run() {
+                    promptAdminText("Restore deleted account",
+                            "Username", new AdminText() {
+                        @Override public void run(String text) {
+                            if (!text.isEmpty()) {
+                                queuePublicOp(book, store,
+                                        "admin_restore_account",
+                                        adminExtra("target", text),
+                                        status);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        adminButton(lists, "Delete requests waiting", new Runnable() {
+            @Override public void run() {
+                queuePublicOp(book, store, "admin_list",
+                        adminExtra("kind", "pending_deletes"), status);
+            }
+        });
+        if (!isDeputy) {
+            adminButton(lists, "Deleted backups (30 days)",
+                    new Runnable() {
+                @Override public void run() {
+                    queuePublicOp(book, store, "admin_list",
+                            adminExtra("kind", "backups"), status);
+                }
+            });
+        }
+        adminButton(lists, "Role bindings", new Runnable() {
+            @Override public void run() {
+                queuePublicOp(book, store, "admin_list",
+                        adminExtra("kind", "bindings"), status);
+            }
+        });
+        if (!isDeputy) {
+            adminButton(lists, "Outstanding claim codes",
+                    new Runnable() {
+                @Override public void run() {
+                    queuePublicOp(book, store, "admin_list",
+                            adminExtra("kind", "claim_codes"), status);
+                }
+            });
+        }
+        layout.addView(lists);
+
+        if (!isDeputy) {
+            LinearLayout create = card();
+            create.addView(sectionTitle("Set up"));
+            adminButton(create, "Create body", new Runnable() {
+                @Override public void run() {
+                    if (isAdmin) {
+                        promptAdminTwo("Create body (live now)",
+                                "Body name",
+                                "Channel slot (blank = default)",
+                                new AdminTwoText() {
+                            @Override public void run(String name,
+                                                      String slot) {
+                                String extra = adminExtra("name", name);
+                                if (!slot.isEmpty()) {
+                                    extra += ",\"channel_slot\":"
+                                            + slot;
+                                }
+                                queuePublicOp(book, store,
+                                        "admin_create_body", extra,
+                                        status);
+                            }
+                        });
+                    } else {
+                        promptAdminText(
+                                "Create body (waits for admin "
+                                        + "approval + channel)",
+                                "Body name", new AdminText() {
+                            @Override public void run(String name) {
+                                if (!name.isEmpty()) {
+                                    queuePublicOp(book, store,
+                                            "admin_create_body",
+                                            adminExtra("name", name),
+                                            status);
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+            adminButton(create, "Create private chat (two people)",
+                    new Runnable() {
+                @Override public void run() {
+                    promptAdminTwo("Create private chat",
+                            "First person name", "Second person name",
+                            new AdminTwoText() {
+                        @Override public void run(String a, String b) {
+                            queuePublicOp(book, store,
+                                    "admin_create_private",
+                                    adminExtra("member_a", a) + ","
+                                            + adminExtra("member_b", b),
+                                    status);
+                        }
+                    });
+                }
+            });
+            adminButton(create,
+                    "Issue one-time claim code (shown once)",
+                    new Runnable() {
+                @Override public void run() {
+                    if (isAdmin) {
+                        promptAdminTwo("Issue claim code",
+                                "Role: admin, head, or deputy",
+                                "Body id (blank for admin)",
+                                new AdminTwoText() {
+                            @Override public void run(String role,
+                                                      String body) {
+                                queuePublicOp(book, store,
+                                        "admin_issue_code",
+                                        adminExtra("role", role) + ","
+                                                + adminExtra("body_id",
+                                                        body),
+                                        status);
+                            }
+                        });
+                    } else {
+                        choiceAdmin("Issue claim code for your body",
+                                new String[]{"Head", "Deputy"},
+                                new AdminChoice() {
+                            @Override public void run(int which) {
+                                queuePublicOp(book, store,
+                                        "admin_issue_code",
+                                        adminExtra("role",
+                                                which == 0 ? "head"
+                                                        : "deputy"),
+                                        status);
+                            }
+                        });
+                    }
+                }
+            });
+            if (isAdmin) {
+                adminButton(create, "Allowed transport channels",
+                        new Runnable() {
+                    @Override public void run() {
+                        promptAdminText(
+                                "Allowed transport channels",
+                                "Slots, e.g. 1,2 — set each up on "
+                                        + "the radios by hand",
+                                new AdminText() {
+                            @Override public void run(String text) {
+                                if (!text.isEmpty()) {
+                                    queuePublicOp(book, store,
+                                            "admin_set_transport",
+                                            adminExtra(
+                                                    "transport_channels",
+                                                    text),
+                                            status);
+                                }
+                            }
+                        });
+                    }
+                });
+                adminButton(create, "Web setup page on/off",
+                        new Runnable() {
+                    @Override public void run() {
+                        choiceAdmin("Web setup page",
+                                new String[]{
+                                        "Turn ON (default)",
+                                        "Turn OFF — app setup over "
+                                                + "mesh still works"},
+                                new AdminChoice() {
+                            @Override public void run(int which) {
+                                queuePublicOp(book, store,
+                                        "admin_set_web_setup",
+                                        "\"enabled\":"
+                                                + (which == 0),
+                                        status);
+                            }
+                        });
+                    }
+                });
+                adminButton(create,
+                        "Web setup remote access on/off",
+                        new Runnable() {
+                    @Override public void run() {
+                        choiceAdmin("Web setup remote access",
+                                new String[]{
+                                        "Local network only "
+                                                + "(default)",
+                                        "Allow remote/internet "
+                                                + "(HA login still "
+                                                + "required)"},
+                                new AdminChoice() {
+                            @Override public void run(int which) {
+                                queuePublicOp(book, store,
+                                        "admin_set_web_setup",
+                                        "\"remote\":"
+                                                + (which == 1),
+                                        status);
+                            }
+                        });
+                    }
+                });
+                adminButton(create, "Plain channel relay on/off",
+                        new Runnable() {
+                    @Override public void run() {
+                        choiceAdmin("Plain channel relay",
+                                new String[]{"Turn ON", "Turn OFF"},
+                                new AdminChoice() {
+                            @Override public void run(int which) {
+                                queuePublicOp(book, store,
+                                        "admin_set_plain_relay",
+                                        "\"enabled\":"
+                                                + (which == 0),
+                                        status);
+                            }
+                        });
+                    }
+                });
+            }
+            layout.addView(create);
+        }
+
+        addMeshAdminItems(layout, book, store, status, isAdmin,
+                isDeputy);
+
+        LinearLayout danger = card();
+        danger.addView(sectionTitle("My role"));
+        Button unbind = adminButton(danger,
+                "Unbind my " + book.meshRole + " role",
+                new Runnable() {
+            @Override public void run() {
+                confirmTwice("Unbind my role?",
+                        "This account loses admin/head setup over "
+                                + "the mesh. You would need a new "
+                                + "claim code to get it back.",
+                        "Unbind role",
+                        "Unbind my role for good?",
+                        "The server binding for this account is "
+                                + "revoked right away.",
+                        "Yes, unbind for good",
+                        new Runnable() {
+                    @Override public void run() {
+                        queuePublicOp(book, store, "admin_unbind",
+                                "", status);
+                    }
+                });
+            }
+        });
+        unbind.setTextColor(DANGER);
+        layout.addView(danger);
+        adminButton(layout, "Back", new Runnable() {
+            @Override public void run() {
+                showLockedGroups();
+            }
+        });
+        setShellContent(root, "settings");
+    }
+
+    private void addMeshAdminItems(LinearLayout layout,
+                                   final LockedBook book,
+                                   final LockedStore store,
+                                   final TextView status,
+                                   final boolean isAdmin,
+                                   final boolean isDeputy) {
+        String reply = book.meshAdminReply;
+        if (reply.isEmpty() || !reply.contains("\"items\":")) {
+            return;
+        }
+        final String kind = JsonMini.jsonString(reply, "kind");
+        java.util.List<String> items =
+                PublicAccess.objectsIn(reply, "items");
+        LinearLayout card = card();
+        card.addView(sectionTitle(kind.replace('_', ' ') + " — "
+                + items.size() + " of "
+                + JsonMini.jsonLong(reply, "total", items.size())));
+        if (items.isEmpty()) {
+            card.addView(label("Nothing here.", 15, MUTED, false));
+        }
+        for (final String item : items) {
+            card.addView(label(meshAdminItemLabel(kind, item), 15,
+                    TEXT, true));
+            addMeshAdminItemButtons(card, kind, item, reply, book,
+                    store, status, isAdmin, isDeputy);
+        }
+        if (reply.contains("\"has_more\":true")) {
+            final long next = JsonMini.jsonLong(reply, "next_cursor",
+                    0);
+            final String bodyId = JsonMini.jsonString(reply,
+                    "body_id");
+            final String groupTag = JsonMini.jsonString(reply,
+                    "group_tag");
+            adminButton(card, "Next page", new Runnable() {
+                @Override public void run() {
+                    String extra = adminExtra("kind", kind)
+                            + ",\"cursor\":" + next;
+                    if (!bodyId.isEmpty()) {
+                        extra += "," + adminExtra("body_id", bodyId);
+                    }
+                    if (!groupTag.isEmpty()) {
+                        extra += ","
+                                + adminExtra("group_tag", groupTag);
+                    }
+                    queuePublicOp(book, store, "admin_list", extra,
+                            status);
+                }
+            });
+        }
+        layout.addView(card);
+    }
+
+    private String meshAdminItemLabel(String kind, String item) {
+        if ("pending_bodies".equals(kind)) {
+            return JsonMini.jsonString(item, "body_name")
+                    + " — waiting for admin approval\nHead: "
+                    + String.join(", ",
+                            PublicAccess.stringArray(item, "heads"))
+                    + " · " + JsonMini.jsonLong(item, "chats", 0)
+                    + " chat(s), "
+                    + JsonMini.jsonLong(item, "members", 0)
+                    + " member(s)\nBody id: "
+                    + JsonMini.jsonString(item, "body_id");
+        }
+        if ("bodies".equals(kind)) {
+            return JsonMini.jsonString(item, "body_name") + " — "
+                    + JsonMini.jsonString(item, "status")
+                    + ", channel "
+                    + JsonMini.jsonLong(item, "channel_slot", 0)
+                    + "\n" + JsonMini.jsonLong(item, "chats", 0)
+                    + " chat(s), "
+                    + JsonMini.jsonLong(item, "members", 0)
+                    + " member(s)\nBody id: "
+                    + JsonMini.jsonString(item, "body_id");
+        }
+        if ("chats".equals(kind)) {
+            return JsonMini.jsonString(item, "name") + " ("
+                    + JsonMini.jsonString(item, "kind") + ") — "
+                    + JsonMini.jsonString(item, "status")
+                    + ", channel "
+                    + JsonMini.jsonLong(item, "channel_slot", 0)
+                    + ", " + JsonMini.jsonLong(item, "members", 0)
+                    + " member(s)"
+                    + (item.contains("\"ended\":true")
+                            ? ", ended" : "");
+        }
+        if ("members".equals(kind)) {
+            return "#" + JsonMini.jsonLong(item, "member_id", 0)
+                    + " " + JsonMini.jsonString(item, "name")
+                    + " (" + JsonMini.jsonString(item, "role") + ")"
+                    + (item.contains("\"revoked\":true")
+                            ? " — revoked" : "");
+        }
+        if ("accounts".equals(kind)) {
+            return JsonMini.jsonString(item, "username") + " — "
+                    + JsonMini.jsonString(item, "status") + "\n"
+                    + JsonMini.jsonLong(item, "contacts", 0)
+                    + " contact(s), "
+                    + JsonMini.jsonLong(item, "blocked", 0)
+                    + " blocked, "
+                    + JsonMini.jsonLong(item, "reports", 0)
+                    + " report(s)";
+        }
+        if ("pending_deletes".equals(kind)) {
+            return "Delete "
+                    + JsonMini.jsonString(item, "kind_label") + ": "
+                    + JsonMini.jsonString(item, "name")
+                    + "\nNothing is deleted until the admin "
+                    + "approves.";
+        }
+        if ("backups".equals(kind)) {
+            return JsonMini.jsonString(item, "name") + " ("
+                    + JsonMini.jsonString(item, "kind") + ") — "
+                    + JsonMini.jsonLong(item, "chats", 0)
+                    + " chat(s), kept 30 days";
+        }
+        if ("bindings".equals(kind)) {
+            return JsonMini.jsonString(item, "username") + " — "
+                    + JsonMini.jsonString(item, "role")
+                    + (JsonMini.jsonString(item, "body_id").isEmpty()
+                            ? "" : " (own body only)");
+        }
+        if ("claim_codes".equals(kind)) {
+            return "Outstanding "
+                    + JsonMini.jsonString(item, "role")
+                    + " claim code";
+        }
+        return item;
+    }
+
+    private void addMeshAdminItemButtons(
+            LinearLayout card, String kind, final String item,
+            String reply, final LockedBook book,
+            final LockedStore store, final TextView status,
+            final boolean isAdmin, final boolean isDeputy) {
+        final String bodyId = JsonMini.jsonString(item, "body_id");
+        final String groupTag = JsonMini.jsonString(item,
+                "group_tag").isEmpty()
+                ? JsonMini.jsonString(reply, "group_tag")
+                : JsonMini.jsonString(item, "group_tag");
+        final String name = JsonMini.jsonString(item, "name");
+        if ("pending_bodies".equals(kind) && isAdmin) {
+            adminButton(card, "Approve and choose channel",
+                    new Runnable() {
+                @Override public void run() {
+                    promptAdminText("Approve and choose channel",
+                            "Channel slot", new AdminText() {
+                        @Override public void run(String slot) {
+                            if (!slot.isEmpty()) {
+                                queuePublicOp(book, store,
+                                        "admin_approve_body",
+                                        adminExtra("body_id", bodyId)
+                                                + ",\"channel_slot\":"
+                                                + slot,
+                                        status);
+                            }
+                        }
+                    });
+                }
+            });
+            Button reject = adminButton(card, "Reject and delete",
+                    new Runnable() {
+                @Override public void run() {
+                    confirmTwice("Reject this pending body?",
+                            "The body, its chats and members are "
+                                    + "deleted.",
+                            "Reject body",
+                            "Delete this pending body for good?",
+                            "Every chat and member in it is gone. "
+                                    + "(A backup is kept 30 days.)",
+                            "Yes, delete for good",
+                            new Runnable() {
+                        @Override public void run() {
+                            queuePublicOp(book, store,
+                                    "admin_reject_body",
+                                    adminExtra("body_id", bodyId),
+                                    status);
+                        }
+                    });
+                }
+            });
+            reject.setTextColor(DANGER);
+        } else if ("bodies".equals(kind)) {
+            adminButton(card, "Chats in this body", new Runnable() {
+                @Override public void run() {
+                    queuePublicOp(book, store, "admin_list",
+                            adminExtra("kind", "chats") + ","
+                                    + adminExtra("body_id", bodyId),
+                            status);
+                }
+            });
+            if (!isDeputy) {
+                adminButton(card, "Create room in this body",
+                        new Runnable() {
+                    @Override public void run() {
+                        promptAdminText("Create room", "Room name",
+                                new AdminText() {
+                            @Override public void run(String text) {
+                                if (!text.isEmpty()) {
+                                    queuePublicOp(book, store,
+                                            "admin_create_room",
+                                            adminExtra("body_id",
+                                                    bodyId) + ","
+                                                    + adminExtra(
+                                                            "name",
+                                                            text),
+                                            status);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            if (isAdmin) {
+                adminButton(card, "Assign body to a channel",
+                        new Runnable() {
+                    @Override public void run() {
+                        promptAdminText("Assign body to a channel",
+                                "Channel slot", new AdminText() {
+                            @Override public void run(String slot) {
+                                if (!slot.isEmpty()) {
+                                    queuePublicOp(book, store,
+                                            "admin_set_body_channel",
+                                            adminExtra("body_id",
+                                                    bodyId)
+                                                    + ",\"channel_slot\":"
+                                                    + slot,
+                                            status);
+                                }
+                            }
+                        });
+                    }
+                });
+                if ("suspended".equals(
+                        JsonMini.jsonString(item, "status"))) {
+                    adminButton(card,
+                            "Reactivate and choose channel",
+                            new Runnable() {
+                        @Override public void run() {
+                            promptAdminText(
+                                    "Reactivate and choose channel",
+                                    "Channel slot", new AdminText() {
+                                @Override public void run(
+                                        String slot) {
+                                    if (!slot.isEmpty()) {
+                                        queuePublicOp(book, store,
+                                                "admin_approve_body",
+                                                adminExtra("body_id",
+                                                        bodyId)
+                                                        + ",\"channel_slot\":"
+                                                        + slot,
+                                                status);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                } else if ("active".equals(
+                        JsonMini.jsonString(item, "status"))) {
+                    adminButton(card, "Suspend this body",
+                            new Runnable() {
+                        @Override public void run() {
+                            confirmOnce("Suspend this body?",
+                                    "Relay and bundles stop until "
+                                            + "you reactivate it.",
+                                    "Suspend",
+                                    new Runnable() {
+                                @Override public void run() {
+                                    queuePublicOp(book, store,
+                                            "admin_suspend_body",
+                                            adminExtra("body_id",
+                                                    bodyId),
+                                            status);
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            if (!isDeputy) {
+                Button delete = adminButton(card,
+                        isAdmin ? "Delete this whole body"
+                                : "Ask admin to delete my body",
+                        new Runnable() {
+                    @Override public void run() {
+                        confirmTwice("Delete this whole body?",
+                                isAdmin
+                                        ? "Every chat and member "
+                                                + "in it is gone. (A "
+                                                + "backup is kept 30 "
+                                                + "days.)"
+                                        : "Nothing is deleted until "
+                                                + "the admin approves, "
+                                                + "and the admin is "
+                                                + "notified.",
+                                "Delete body",
+                                "Delete this body for good?",
+                                "This cannot be undone from the "
+                                        + "app.",
+                                "Yes, delete for good",
+                                new Runnable() {
+                            @Override public void run() {
+                                queuePublicOp(book, store,
+                                        "admin_delete_body",
+                                        adminExtra("body_id", bodyId),
+                                        status);
+                            }
+                        });
+                    }
+                });
+                delete.setTextColor(DANGER);
+            }
+        } else if ("chats".equals(kind)) {
+            adminButton(card, "Members", new Runnable() {
+                @Override public void run() {
+                    queuePublicOp(book, store, "admin_list",
+                            adminExtra("kind", "members") + ","
+                                    + adminExtra("group_tag",
+                                            groupTag),
+                            status);
+                }
+            });
+            adminButton(card, "Rename chat", new Runnable() {
+                @Override public void run() {
+                    promptAdminText("Rename chat", "New name",
+                            new AdminText() {
+                        @Override public void run(String text) {
+                            if (!text.isEmpty()) {
+                                queuePublicOp(book, store,
+                                        "admin_rename",
+                                        adminExtra("group_tag",
+                                                groupTag) + ","
+                                                + adminExtra("name",
+                                                        text),
+                                        status);
+                            }
+                        }
+                    });
+                }
+            });
+            adminButton(card, "Add member", new Runnable() {
+                @Override public void run() {
+                    promptAdminTwo("Add member", "Member name",
+                            "Role: worker, deputy, or head",
+                            new AdminTwoText() {
+                        @Override public void run(String memberName,
+                                                  String role) {
+                            queuePublicOp(book, store,
+                                    "admin_add_member",
+                                    adminExtra("group_tag", groupTag)
+                                            + "," + adminExtra("name",
+                                                    memberName)
+                                            + "," + adminExtra("role",
+                                                    role.isEmpty()
+                                                            ? "worker"
+                                                            : role),
+                                    status);
+                        }
+                    });
+                }
+            });
+            adminButton(card, "Rotate lock", new Runnable() {
+                @Override public void run() {
+                    confirmOnce("Rotate lock?",
+                            "Members get a new lock over the mesh. "
+                                    + "Revoked members get nothing.",
+                            "Rotate", new Runnable() {
+                        @Override public void run() {
+                            queuePublicOp(book, store,
+                                    "admin_rotate",
+                                    adminExtra("group_tag", groupTag),
+                                    status);
+                        }
+                    });
+                }
+            });
+            if (!isDeputy) {
+                boolean isPrivate = "private".equals(
+                        JsonMini.jsonString(item, "kind"));
+                Button delete = adminButton(card,
+                        isPrivate ? "End private chat"
+                                : isAdmin ? "Delete this chat"
+                                : "Ask admin to delete this chat",
+                        new Runnable() {
+                    @Override public void run() {
+                        confirmTwice("Delete this chat?",
+                                isAdmin
+                                        ? "Members are revoked and "
+                                                + "the chat is gone. "
+                                                + "(A backup is kept "
+                                                + "30 days.)"
+                                        : "Nothing is deleted until "
+                                                + "the admin approves.",
+                                "Delete chat",
+                                "Delete this chat for good?",
+                                "This cannot be undone from the "
+                                        + "app.",
+                                "Yes, delete for good",
+                                new Runnable() {
+                            @Override public void run() {
+                                queuePublicOp(book, store,
+                                        isPrivate
+                                                ? "admin_end_private"
+                                                : "admin_delete_room",
+                                        adminExtra("group_tag",
+                                                groupTag),
+                                        status);
+                            }
+                        });
+                    }
+                });
+                delete.setTextColor(DANGER);
+            }
+        } else if ("members".equals(kind)) {
+            final long memberId = JsonMini.jsonLong(item,
+                    "member_id", 0);
+            if (!isDeputy) {
+                adminButton(card,
+                        "Provision bundle (shown once to me)",
+                        new Runnable() {
+                    @Override public void run() {
+                        choiceAdmin("Provision bundle",
+                                new String[]{
+                                        "First show only",
+                                        "Reissue (already shown)"},
+                                new AdminChoice() {
+                            @Override public void run(int which) {
+                                queuePublicOp(book, store,
+                                        "admin_provision",
+                                        adminExtra("group_tag",
+                                                groupTag)
+                                                + ",\"member_id\":"
+                                                + memberId
+                                                + ",\"reissue\":"
+                                                + (which == 1),
+                                        status);
+                            }
+                        });
+                    }
+                });
+                adminButton(card, "Set role", new Runnable() {
+                    @Override public void run() {
+                        choiceAdmin("Set role",
+                                new String[]{"Head", "Deputy",
+                                        "Worker"},
+                                new AdminChoice() {
+                            @Override public void run(int which) {
+                                String role = which == 0 ? "head"
+                                        : which == 1 ? "deputy"
+                                        : "worker";
+                                queuePublicOp(book, store,
+                                        "admin_set_role",
+                                        adminExtra("group_tag",
+                                                groupTag)
+                                                + ",\"member_id\":"
+                                                + memberId + ","
+                                                + adminExtra("role",
+                                                        role),
+                                        status);
+                            }
+                        });
+                    }
+                });
+            }
+            Button remove = adminButton(card, "Remove member",
+                    new Runnable() {
+                @Override public void run() {
+                    confirmTwice("Remove this member?",
+                            "Their key is revoked and the lock "
+                                    + "rotates without them.",
+                            "Remove member",
+                            "Remove this member for good?",
+                            "They cannot read or send in this chat.",
+                            "Yes, remove for good",
+                            new Runnable() {
+                        @Override public void run() {
+                            queuePublicOp(book, store,
+                                    "admin_remove_member",
+                                    adminExtra("group_tag", groupTag)
+                                            + ",\"member_id\":"
+                                            + memberId,
+                                    status);
+                        }
+                    });
+                }
+            });
+            remove.setTextColor(DANGER);
+        } else if ("accounts".equals(kind) && isAdmin) {
+            final String username = JsonMini.jsonString(item,
+                    "username");
+            String[][] actions = {
+                    {"Disable account", "disable"},
+                    {"Enable account", "enable"}};
+            for (final String[] pair : actions) {
+                adminButton(card, pair[0], new Runnable() {
+                    @Override public void run() {
+                        queuePublicOp(book, store,
+                                "admin_account_action",
+                                adminExtra("action", pair[1]) + ","
+                                        + adminExtra("target",
+                                                username),
+                                status);
+                    }
+                });
+            }
+            adminButton(card, "Reset login", new Runnable() {
+                @Override public void run() {
+                    confirmOnce("Reset login?",
+                            "They set a new password with their "
+                                    + "recovery code. No password is "
+                                    + "shown or set here.",
+                            "Reset login", new Runnable() {
+                        @Override public void run() {
+                            queuePublicOp(book, store,
+                                    "admin_account_action",
+                                    adminExtra("action",
+                                            "reset_login") + ","
+                                            + adminExtra("target",
+                                                    username),
+                                    status);
+                        }
+                    });
+                }
+            });
+            Button delete = adminButton(card, "Delete account",
+                    new Runnable() {
+                @Override public void run() {
+                    confirmTwice("Delete this account?",
+                            "Their account and keys are gone and "
+                                    + "they are removed from every "
+                                    + "private/group chat. (A backup "
+                                    + "is kept 30 days.)",
+                            "Delete account",
+                            "Delete this account for good?",
+                            "This cannot be undone from the app.",
+                            "Yes, delete for good",
+                            new Runnable() {
+                        @Override public void run() {
+                            queuePublicOp(book, store,
+                                    "admin_account_action",
+                                    adminExtra("action", "delete")
+                                            + "," + adminExtra(
+                                                    "target",
+                                                    username),
+                                    status);
+                        }
+                    });
+                }
+            });
+            delete.setTextColor(DANGER);
+        } else if ("pending_deletes".equals(kind)) {
+            final String requestId = JsonMini.jsonString(item,
+                    "request_id");
+            if (isAdmin) {
+                Button approve = adminButton(card,
+                        "Approve delete", new Runnable() {
+                    @Override public void run() {
+                        confirmTwice("Approve this delete?",
+                                "It is deleted now. (A backup is "
+                                        + "kept 30 days.)",
+                                "Approve delete",
+                                "Delete it for good now?",
+                                "This cannot be undone from the "
+                                        + "app.",
+                                "Yes, delete for good",
+                                new Runnable() {
+                            @Override public void run() {
+                                queuePublicOp(book, store,
+                                        "admin_approve_delete",
+                                        adminExtra("request_id",
+                                                requestId),
+                                        status);
+                            }
+                        });
+                    }
+                });
+                approve.setTextColor(DANGER);
+                adminButton(card, "Reject — keep it", new Runnable() {
+                    @Override public void run() {
+                        confirmOnce("Reject this delete request?",
+                                "Nothing is deleted; the body/chat "
+                                        + "stays exactly as it was.",
+                                "Reject — keep it", new Runnable() {
+                            @Override public void run() {
+                                queuePublicOp(book, store,
+                                        "admin_reject_delete",
+                                        adminExtra("request_id",
+                                                requestId),
+                                        status);
+                            }
+                        });
+                    }
+                });
+            } else {
+                adminButton(card, "Cancel my delete request",
+                        new Runnable() {
+                    @Override public void run() {
+                        queuePublicOp(book, store,
+                                "admin_cancel_delete",
+                                adminExtra("request_id", requestId),
+                                status);
+                    }
+                });
+            }
+        } else if ("backups".equals(kind) && !isDeputy) {
+            final String backupId = JsonMini.jsonString(item,
+                    "backup_id");
+            adminButton(card, "Restore this backup", new Runnable() {
+                @Override public void run() {
+                    confirmOnce("Restore this deleted backup?",
+                            "Its account/chats, members and keys "
+                                    + "come back as they were before "
+                                    + "the delete.",
+                            "Restore", new Runnable() {
+                        @Override public void run() {
+                            queuePublicOp(book, store,
+                                    "admin_restore_backup",
+                                    adminExtra("backup_id", backupId),
+                                    status);
+                        }
+                    });
+                }
+            });
+            Button purge = adminButton(card,
+                    "Delete this backup for good", new Runnable() {
+                @Override public void run() {
+                    confirmTwice("Delete this backup?",
+                            "The backup and its sealed history "
+                                    + "are deleted. After this it "
+                                    + "cannot be restored.",
+                            "Delete backup",
+                            "Delete this backup for good?",
+                            "This cannot be undone.",
+                            "Yes, delete for good",
+                            new Runnable() {
+                        @Override public void run() {
+                            queuePublicOp(book, store,
+                                    "admin_purge_backup",
+                                    adminExtra("backup_id", backupId),
+                                    status);
+                        }
+                    });
+                }
+            });
+            purge.setTextColor(DANGER);
+        } else if ("bindings".equals(kind) && !isDeputy) {
+            final String bindingId = JsonMini.jsonString(item,
+                    "binding_id");
+            Button revoke = adminButton(card,
+                    "Revoke this role binding", new Runnable() {
+                @Override public void run() {
+                    confirmTwice("Revoke this role binding?",
+                            "That account loses admin/head setup "
+                                    + "over the mesh right away.",
+                            "Revoke binding",
+                            "Revoke this binding for good?",
+                            "They would need a new claim code.",
+                            "Yes, revoke for good",
+                            new Runnable() {
+                        @Override public void run() {
+                            queuePublicOp(book, store,
+                                    "admin_revoke_binding",
+                                    adminExtra("binding_id",
+                                            bindingId),
+                                    status);
+                        }
+                    });
+                }
+            });
+            revoke.setTextColor(DANGER);
+        } else if ("claim_codes".equals(kind) && !isDeputy) {
+            final String codeId = JsonMini.jsonString(item,
+                    "code_id");
+            adminButton(card, "Revoke this claim code",
+                    new Runnable() {
+                @Override public void run() {
+                    confirmOnce("Revoke this claim code?",
+                            "It stops working right away.",
+                            "Revoke code", new Runnable() {
+                        @Override public void run() {
+                            queuePublicOp(book, store,
+                                    "admin_revoke_code",
+                                    adminExtra("code_id", codeId),
+                                    status);
+                        }
+                    });
+                }
+            });
+        }
     }
 
     private Button publicChatButton(final LockedBook.Group group) {
@@ -3513,6 +5391,33 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
             }
         });
         lockedCard.addView(importButton);
+        Button bundleQr = plainButton(
+                "Show bundle QR / text (from box above)");
+        bundleQr.setMinHeight(dp(56));
+        bundleQr.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                String bundleText = bundleField.getText()
+                        .toString().trim();
+                String[] error = {""};
+                if (Mlg1.parseBundle(bundleText, error) == null) {
+                    lockedStatus.setText(bundleText.isEmpty()
+                            ? "Paste a provisioning bundle above "
+                                    + "first."
+                            : error[0]);
+                    return;
+                }
+                // Bundle carries group secrets: show only on
+                // this tap, never log it.
+                String bundleQrText =
+                        Logic.qrBundleText(bundleText);
+                showQrDialog("Bundle QR",
+                        bundleQrText != null ? bundleQrText
+                                : bundleText,
+                        "This bundle holds group secrets. Show it "
+                                + "only to the person joining.");
+            }
+        });
+        lockedCard.addView(bundleQr);
         lockedCard.addView(lockedStatus);
         if (book.groups.values().stream()
                 .noneMatch(g -> !g.kind.startsWith("public_"))) {
@@ -3559,12 +5464,12 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
             }
             java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat(
                     "MMM d, h:mm a", Locale.ROOT);
-            for (LockedBook.Message m : selected.messages) {
+            for (final LockedBook.Message m : book.visibleMessages(selected)) {
                 final double[] lockedLoc = Logic.parseLocation(m.text);
                 TextView row = label(book.senderLabel(selected, m)
                         + "  ·  " + fmt.format(new Date(m.ts * 1000L))
                         + (m.status.isEmpty() ? "" : "  ·  " + m.status)
-                        + "\n" + Logic.expandEmojiShortcodes(m.text)
+                        + "\n" + Logic.displayTextForMessage(m.text)
                         + (lockedLoc == null ? ""
                                 : "\n📍 " + Logic.locationLabel(
                                         lockedLoc[0], lockedLoc[1])
@@ -3582,6 +5487,66 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                                     lockedLoc[0], lockedLoc[1]);
                         }
                     });
+                }
+                if (lockedLoc == null) {
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View view) {
+                        final String ref = Logic.messageRef(
+                                selected.tagHex, m.senderMemberId, m.ts);
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Message")
+                                .setItems(new String[]{
+                                        "React 👍", "React ❤️",
+                                        "Quote reply",
+                                        "Mute/unmute sender (this phone)"},
+                                        new android.content.DialogInterface
+                                                .OnClickListener() {
+                                    @Override public void onClick(
+                                            android.content.DialogInterface d,
+                                            int which) {
+                                        try {
+                                            if (which < 2) {
+                                                String rx = Logic.reactionText(
+                                                        ref, which == 0
+                                                                ? "thumbsup"
+                                                                : "heart");
+                                                synchronized (lockedStore) {
+                                                    book.sealOutgoing(
+                                                            selected, rx,
+                                                            System.currentTimeMillis() / 1000L);
+                                                    lockedStore.save();
+                                                }
+                                                flushLockedPending();
+                                            } else if (which == 2) {
+                                                String q = Logic.quoteText(
+                                                        ref, m.text,
+                                                        "Reply: ", 608);
+                                                if (q != null
+                                                        && lockedComposer != null) {
+                                                    lockedComposer.setText(
+                                                            q);
+                                                }
+                                            } else {
+                                                synchronized (lockedStore) {
+                                                    book.toggleMute(
+                                                            "member:"
+                                                                    + m.senderMemberId);
+                                                    lockedStore.save();
+                                                }
+                                            }
+                                        } catch (Exception e) {
+                                            Toast.makeText(
+                                                    MainActivity.this,
+                                                    e.getMessage(), 1)
+                                                    .show();
+                                        }
+                                        showLockedGroups();
+                                    }
+                                })
+                                .setNegativeButton("Cancel", null)
+                                .show();
+                    }
+                });
                 }
                 row.setBackground(roundedStroke(
                         m.outgoing ? BUBBLE_OUT : BUBBLE_IN, 14, BORDER));
@@ -3660,6 +5625,149 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
                 }
             });
             lockedCard.addView(sendLocked);
+            // Catch up missed messages: every group, public and
+            // restricted alike. Public rides the account op with
+            // a cursor; restricted seals a locked request.
+            {
+                Button catchUp = plainButton(
+                        "Catch up missed messages");
+                catchUp.setMinHeight(dp(56));
+                catchUp.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View view) {
+                        long[] cursor = LockedBook
+                                .catchUpCursor(selected);
+                        if (selected.kind.startsWith("public_")) {
+                            queuePublicOp(book, lockedStore,
+                                    "catch_up",
+                                    "\"group_tag\":\""
+                                            + selected.tagHex
+                                            + "\",\"after_ts\":"
+                                            + cursor[0]
+                                            + ",\"after_id\":"
+                                            + cursor[1]
+                                            + ",\"limit\":20",
+                                    lockedStatus);
+                        } else {
+                            synchronized (lockedStore) {
+                                book.sealCatchUpRequest(selected,
+                                        System.currentTimeMillis()
+                                                / 1000L);
+                                // Counter must persist before
+                                // the radio send.
+                                if (!lockedStore.save()) {
+                                    lockedStatus.setText(
+                                            "Could not save on "
+                                            + "this phone, so "
+                                            + "nothing was sent.");
+                                    return;
+                                }
+                            }
+                            flushLockedPending();
+                            lockedStatus.setText(
+                                    "Catch-up asked over the mesh. "
+                                    + "Missed messages will file "
+                                    + "here when the server "
+                                    + "answers.");
+                        }
+                    }
+                });
+                lockedCard.addView(catchUp);
+            }
+            if ("public_group".equals(selected.kind)) {
+                // Leaving / creator removing a member asks TWICE.
+                Button leaveButton = plainButton(
+                        "Leave this group chat");
+                leaveButton.setTextColor(DANGER);
+                leaveButton.setMinHeight(dp(56));
+                LinearLayout.LayoutParams lvParams =
+                        new LinearLayout.LayoutParams(-1, -2);
+                lvParams.topMargin = dp(10);
+                leaveButton.setLayoutParams(lvParams);
+                leaveButton.setOnClickListener(
+                        new View.OnClickListener() {
+                    @Override public void onClick(View view) {
+                        confirmTwice(
+                                "Leave this group chat?",
+                                "Leave " + selected.name + "?",
+                                "Leave group",
+                                "Leave this group chat for good?",
+                                "You are removed from "
+                                        + selected.name
+                                        + " and its lock rotates "
+                                        + "without you. You would "
+                                        + "need a new invite to "
+                                        + "join again.",
+                                "Yes, leave for good",
+                                new Runnable() {
+                                    @Override public void run() {
+                                        queuePublicOp(book,
+                                                lockedStore, "leave",
+                                                "\"group_tag\":\""
+                                                        + selected.tagHex
+                                                        + "\"",
+                                                lockedStatus);
+                                    }
+                                });
+                    }
+                });
+                lockedCard.addView(leaveButton);
+                if (selected.creator.equalsIgnoreCase(
+                        book.publicUsername)) {
+                    for (final String memberName
+                            : selected.memberNames.values()) {
+                        if (memberName.equalsIgnoreCase(
+                                book.publicUsername)
+                                || memberName.equals("Admin")) {
+                            continue;
+                        }
+                        Button removeMember = plainButton(
+                                "Remove " + memberName
+                                        + " from this group");
+                        removeMember.setTextColor(DANGER);
+                        removeMember.setMinHeight(dp(56));
+                        LinearLayout.LayoutParams rm2Params =
+                                new LinearLayout.LayoutParams(-1, -2);
+                        rm2Params.topMargin = dp(8);
+                        removeMember.setLayoutParams(rm2Params);
+                        removeMember.setOnClickListener(
+                                new View.OnClickListener() {
+                            @Override public void onClick(View view) {
+                                confirmTwice(
+                                        "Remove " + memberName
+                                                + " from this group?",
+                                        "Remove " + memberName
+                                                + " from "
+                                                + selected.name + "?",
+                                        "Remove member",
+                                        "Remove " + memberName
+                                                + " for good?",
+                                        memberName
+                                                + " is removed and "
+                                                + "the lock rotates "
+                                                + "without them. They "
+                                                + "cannot read or send "
+                                                + "in this chat.",
+                                        "Yes, remove for good",
+                                        new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                queuePublicOp(book,
+                                                        lockedStore,
+                                                        "remove_member",
+                                                        "\"group_tag\":\""
+                                                                + selected.tagHex
+                                                                + "\",\"target\":\""
+                                                                + JsonMini.jsonEscape(memberName)
+                                                                + "\"",
+                                                        lockedStatus);
+                                            }
+                                        });
+                            }
+                        });
+                        lockedCard.addView(removeMember);
+                    }
+                }
+            }
             Button removeButton = plainButton("Remove this locked group");
             removeButton.setTextColor(DANGER);
             LinearLayout.LayoutParams rmParams =
@@ -3668,12 +5776,31 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
             removeButton.setLayoutParams(rmParams);
             removeButton.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View view) {
-                    synchronized (lockedStore) {
-                        book.removeGroup(selected.tagHex);
-                        lockedStore.save();
-                    }
-                    MainActivity.this.selectedLockedTag = "";
-                    MainActivity.this.showLockedGroups();
+                    confirmTwice(
+                            "Remove this locked group?",
+                            "Remove " + selected.name
+                                    + " from this phone?",
+                            "Remove group",
+                            "Remove this locked group for good?",
+                            "The group, its keys and its "
+                                    + "messages on this phone are "
+                                    + "gone. You would need a new "
+                                    + "provisioning bundle to join "
+                                    + "again.",
+                            "Yes, remove for good",
+                            new Runnable() {
+                                @Override public void run() {
+                                    synchronized (lockedStore) {
+                                        book.removeGroup(
+                                                selected.tagHex);
+                                        lockedStore.save();
+                                    }
+                                    MainActivity.this
+                                            .selectedLockedTag = "";
+                                    MainActivity.this
+                                            .showLockedGroups();
+                                }
+                            });
                 }
             });
             lockedCard.addView(removeButton);
@@ -3688,6 +5815,41 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
         });
         layout.addView(backButton);
         setShellContent(root, "settings");
+    }
+
+    @Override protected void onActivityResult(int requestCode,
+            int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != 43 || resultCode != RESULT_OK
+                || data == null) {
+            return;
+        }
+        String scanned = data.getStringExtra("SCAN_RESULT");
+        Logic.QrText qr = Logic.parseQrText(scanned);
+        LockedStore store = LockedStore.get(this);
+        synchronized (store) {
+            LockedBook book = store.book();
+            if (qr != null && Logic.QR_KIND_BUNDLE.equals(qr.kind)) {
+                String[] error = {""};
+                Mlg1.Bundle bundle = Mlg1.parseBundle(qr.payload, error);
+                if (bundle != null) {
+                    book.importBundle(bundle);
+                    book.publicStatus = "Locked group added from QR.";
+                } else {
+                    book.publicStatus = error[0];
+                }
+            } else if (qr != null
+                    && Logic.QR_KIND_INVITE.equals(qr.kind)) {
+                this.scannedInviteUsername = qr.payload.trim();
+                book.publicStatus = "Invite scanned: " + qr.payload
+                        + " — tap Add by username to add them.";
+            } else {
+                book.publicStatus = "That QR code is not a "
+                        + "bundle/invite for this app.";
+            }
+            store.save();
+        }
+        showLockedGroups();
     }
 
     public void showSettings() {
@@ -3906,6 +6068,8 @@ public class MainActivity extends Activity implements Engine.Listener, Direct.Li
         if ("chat".equals(this.screen) && this.chatThreadOpen) {
             this.chatThreadOpen = false;
             showChat();
+        } else if ("meshadmin".equals(this.screen)) {
+            showLockedGroups();
         } else if ("locked".equals(this.screen)) {
             showSettings();
         } else if ("settings".equals(this.screen)

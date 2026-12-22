@@ -5,8 +5,8 @@
 **The Android app for Meshtastic Locked Groups — private and public
 messaging over a Meshtastic mesh, with no internet.**
 
-[![App](https://img.shields.io/badge/app-v1.33-green)](#install-from-source)
-[![Integration](https://img.shields.io/badge/integration-v0.5.0-blue)](https://github.com/krisrice1990-alt/meshtastic-locked-groups)
+[![App](https://img.shields.io/badge/app-v1.36-green)](#install-from-source)
+[![Integration](https://img.shields.io/badge/integration-v0.6.1-blue)](https://github.com/krisrice1990-alt/meshtastic-locked-groups)
 [![Support](https://img.shields.io/badge/support-PayPal-00457C?logo=paypal&logoColor=white)](https://paypal.me/ricearoni420)
 
 [Quick start](#quick-start) ·
@@ -38,8 +38,10 @@ mesh only.
 
 > **Status, stated plain:** offline checks pass, but this is **not
 > live-proven yet** end-to-end on a live Home Assistant, gateway radio,
-> member nodes, and phone. That live test is the verdict. There is
-> **no APK download** right now — source only.
+> member nodes, and phone. That live test is the verdict. There
+> is **no APK download** right now — source only, sign your own
+> build. **Uninstall any old Mesh Messenger first** if it was
+> signed with a different key.
 
 ## Quick start
 
@@ -64,7 +66,13 @@ The first screen has two sections:
   sign-up sets a new password, and log-in on a new phone works with
   username + password.
 - **Private organizations** — locked groups set up through the
-  integration's local setup page and approved by the top admin.
+  integration's local setup page (local and optional) or in the
+  app over the mesh, and approved by the top admin.
+- **Admin/head setup over mesh** — claim a one-time code from the
+  admin/head in the app and the role is bound server-side to your
+  Public Access account (an account alone grants no role). Admin
+  does all setup over the mesh; head/deputy only their own body.
+  No internet, no Home Assistant password over the mesh.
   Members join by provisioning bundle, not by username: paste the
   bundle in the app (**Add locked group from bundle**). That bundle is
   your whole credential for the group, and it carries the group's
@@ -85,7 +93,7 @@ policy is readable in the app before you agree.
 | **Plain channel routing** | Plain text from the regular Meshtastic app is filed in the channel it was sent on; plain text on a locked channel is plain channel chat, never a locked group message |
 | **Emoji picker** | One tap inserts the short form (for example `:smile:`); the receiving app shows the emoji. Typed emoji convert to short forms on send |
 | **Location attach** | Only when you tap it: exact, approximate (about 1 km), or area only (about 11 km). Nothing is attached or sent without your tap |
-| **Delete my account** | In Public Access sign-in: account, keys, and chats deleted on the network, local sign-in wiped. Locked groups untouched |
+| **Delete my account** | In Public Access sign-in: asks twice, second confirm says permanent; account, keys, and chats deleted on the network, local sign-in wiped. Locked groups untouched. Removing a locked group from the phone also asks twice |
 | **Node map and queue** | Nodes with a position plotted, list fallback for nodes without GPS, message queue with honest delivery states, notifications, text-to-speech read-aloud |
 | **Dark theme** | Big tap targets throughout |
 
@@ -114,14 +122,14 @@ channel on your node.
 
 ## Install (from source)
 
-There is **no APK download** for the app right now — no signed build is
-published, and the original signing key is not on the build machine.
-To build it yourself:
+There is no APK download right now. Build it from source and
+sign it with your own key. **Uninstall any old Mesh Messenger
+first** if it was signed with a different key — Android will not
+update over an install signed with another key:
 
 - **Requirements:** JDK 17 and Android SDK platform 35
   (`platforms/android-35`) / build-tools 35.0.0, with `ANDROID_HOME`
-  set, plus the R8 jar at `~/workspace/tools/r8.jar` (or set
-  `R8_JAR` to its path). No Gradle and no external dependencies;
+  set, plus the R8 jar (set `R8_JAR` to its path). No Gradle and no external dependencies;
   `build.sh` uses the Android SDK build tools directly (aapt2,
   javac, R8, zipalign, apksigner) with R8 shrinking and obfuscation.
 - `./build.sh` builds a signed APK with **your own** signing key,

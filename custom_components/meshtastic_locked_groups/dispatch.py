@@ -71,6 +71,14 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
     if action == "set_transport_channels":
         return await manager.async_set_transport_channels(
             actor, is_admin, data.get("transport_channels"))
+    if action == "set_web_setup":
+        # Admin only (manager re-checks).  Turning the page off
+        # refuses every web endpoint from then on, this one
+        # included; turn it back on in the app over mesh, the
+        # integration options, the HA service, or the switch.
+        return await manager.async_set_web_setup(
+            actor, is_admin, enabled=data.get("enabled"),
+            remote=data.get("remote"), source=source)
     if action == "set_plain_channel_relay":
         return await manager.async_set_plain_channel_relay(
             actor, is_admin, data.get("enabled", True))
@@ -191,4 +199,47 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
             channel_slot=data.get("channel_slot"))
     if action == "end_private" and group is not None:
         return await manager.async_end_private(actor, is_admin, group.tag_hex)
+    if action == "delete_body":
+        # Admin deletes now; a head only requests it and the
+        # admin must approve before anything is deleted.
+        return await manager.async_delete_body(
+            actor, is_admin, str(data.get("body_id", "")),
+            source=source)
+    if action == "approve_delete":
+        return await manager.async_approve_delete(
+            actor, is_admin, str(data.get("request_id", "")))
+    if action == "reject_delete":
+        return await manager.async_reject_delete(
+            actor, is_admin, str(data.get("request_id", "")))
+    if action == "cancel_delete_request":
+        return await manager.async_cancel_delete_request(
+            actor, is_admin, str(data.get("request_id", "")))
+    if action == "restore_deleted":
+        return await manager.async_restore_deleted(
+            actor, is_admin, str(data.get("backup_id", "")))
+    if action == "purge_deleted_backup":
+        return await manager.async_purge_deleted_backup(
+            actor, is_admin, str(data.get("backup_id", "")))
+    if action == "issue_claim_code":
+        # One-time admin/head claim code for the app over mesh.
+        # Admin: any role.  Head: head/deputy for own body only.
+        return await manager.async_issue_claim_code(
+            actor, is_admin=is_admin,
+            head_bodies=manager.bodies_with_role(actor, ("head",)),
+            role=str(data.get("role", "")),
+            body_id=str(data.get("body_id", "")), source=source)
+    if action == "revoke_mesh_binding":
+        return await manager.async_revoke_mesh_binding(
+            actor, is_admin=is_admin,
+            head_bodies=manager.bodies_with_role(actor, ("head",)),
+            binding_id=str(data.get("binding_id", "")), source=source)
+    if action == "revoke_claim_code":
+        return await manager.async_revoke_claim_code(
+            actor, is_admin=is_admin,
+            head_bodies=manager.bodies_with_role(actor, ("head",)),
+            code_id=str(data.get("code_id", "")), source=source)
+    if action in ("relay_block", "relay_unblock",
+                  "ha_command_admin", "retry_outbox"):
+        return await manager.async_admin_feature_action(
+            actor, is_admin, action, data)
     raise HomeAssistantError(f"unknown action {action!r}")

@@ -38,6 +38,12 @@ RECOVERY_FAIL_LIMIT = 5
 RECOVERY_LOCK_SECONDS = 900
 REPORTS_PER_HOUR = 10
 SIGNUP_PER_NODE_HOUR = 5
+# Proof nonces carry their creation time ("<epoch>.<random>") and
+# are only accepted inside this window; seen nonces are kept for
+# the whole window (pruned by age, never by count), so a captured
+# frame cannot be replayed after other ops push it out of a list.
+PROOF_NONCE_WINDOW_SECONDS = 7 * 24 * 3600
+PROOF_NONCE_FUTURE_SECONDS = 24 * 3600
 
 RESERVED = {
     "admin", "administrator", "system", "server", "homeassistant",
@@ -100,7 +106,23 @@ class Account:
         return username_key(self.username)
 
     def check_proof(self, op: str, nonce: str, proof: str) -> bool:
-        if not nonce or nonce in self.seen_nonces:
+        nonce = str(nonce or "")
+        stamp, dot, random_part = nonce.partition(".")
+        if not dot or not random_part or not stamp.isdigit():
+            return False
+        now = int(time.time())
+        created = int(stamp)
+        if (created < now - PROOF_NONCE_WINDOW_SECONDS
+                or created > now + PROOF_NONCE_FUTURE_SECONDS):
+            return False
+        # Prune by age only: every nonce inside the window stays
+        # remembered, so replay is refused for the whole window.
+        cutoff = now - PROOF_NONCE_WINDOW_SECONDS
+        self.seen_nonces = [
+            n for n in self.seen_nonces
+            if n.partition(".")[0].isdigit()
+            and int(n.partition(".")[0]) >= cutoff]
+        if nonce in self.seen_nonces:
             return False
         expected = hmac.new(
             self.account_secret,
@@ -109,7 +131,6 @@ class Account:
         if not hmac.compare_digest(expected, str(proof or "")):
             return False
         self.seen_nonces.append(nonce)
-        del self.seen_nonces[:-128]
         return True
 
     def public_dict(self) -> dict[str, Any]:

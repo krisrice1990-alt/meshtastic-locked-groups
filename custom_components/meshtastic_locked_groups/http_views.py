@@ -4,8 +4,17 @@ Offline scope: no public endpoints, no apply/recover/reset forms,
 nothing for the phone app to connect to.  The setup page shell
 holds no data or secrets; the action endpoint requires the Home
 Assistant login and re-checks roles server-side on every call.
-This is a local management surface for admin/head, not an internet
-service: do not expose it through a tunnel.
+
+Admin web settings are enforced here on every request, before any
+page or action is served: web setup page off (default on) refuses
+all setup page/action endpoints while app setup over mesh keeps
+working; remote access off (default) allows local-network peer
+addresses only (loopback/private/link-local).  The peer address is
+request.remote only -- forwarded-for headers are never read here,
+so they cannot be spoofed past the check; only HA's own
+trusted-proxy configuration may rewrite the peer address before a
+request reaches us.  Remote access on still requires the HA
+admin/head login on the action endpoint.
 """
 
 from __future__ import annotations
@@ -33,7 +42,18 @@ def _manager(hass: HomeAssistant):
 
 
 def _source(request: web.Request) -> str:
+    # Actual peer address only.  Never a forwarded-for header:
+    # those are spoofable, and HA's trusted-proxy handling (when
+    # the admin configured it) is the only thing allowed to
+    # rewrite the peer address before we see it.
     return request.remote or ""
+
+
+def _web_refusal(manager, request: web.Request) -> str:
+    if manager is None:
+        return ""
+    allowed, reason = manager.web_access_allowed(_source(request))
+    return "" if allowed else reason
 
 
 async def _json_body(request: web.Request) -> dict | None:
@@ -71,6 +91,14 @@ class SetupPageView(HomeAssistantView):
     requires_auth = False  # page shell only; data endpoints check auth
 
     async def get(self, request: web.Request) -> web.Response:
+        manager = _manager(request.app["hass"])
+        refusal = _web_refusal(manager, request)
+        if refusal:
+            return web.Response(
+                text=refusal, status=403,
+                content_type="text/plain",
+                headers={"Cache-Control": "no-store",
+                         "X-Content-Type-Options": "nosniff"})
         return web.Response(text=SETUP_HTML, content_type="text/html",
                             headers={"Cache-Control": "no-store",
                                      "X-Content-Type-Options": "nosniff",
@@ -96,6 +124,9 @@ class ActionView(HomeAssistantView):
         manager = _manager(request.app["hass"])
         if manager is None:
             return _reply({"error": "not loaded"}, 503)
+        refusal = _web_refusal(manager, request)
+        if refusal:
+            return _reply({"error": refusal}, 403)
         user = request.get("hass_user")
         if user is None:
             return _reply({"error": "unauthorized"}, 401)

@@ -281,7 +281,317 @@ public final class LockedChecks {
             throw new AssertionError("source grep failed: " + e);
         }
 
+        // Local mute + safety timer + catch-up merge on the book.
+        LockedBook book2 = new LockedBook();
+        LockedBook.Group g2 = new LockedBook.Group();
+        g2.tagHex = "a1b2c3d4";
+        g2.name = "Family";
+        g2.epoch = 2;
+        g2.groupKey = range(0, 32);
+        g2.memberId = 7;
+        g2.memberName = "Kris";
+        g2.memberSecret = range(32, 64);
+        g2.memberNames.put(7, "Kris");
+        g2.memberNames.put(8, "Bob");
+        g2.memberNames.put(9, "Carol");
+        book2.groups.put(g2.tagHex, g2);
+        LockedBook.Message own = new LockedBook.Message();
+        own.ts = 100;
+        own.senderMemberId = 7;
+        own.text = "on my way";
+        own.outgoing = true;
+        own.status = "waiting";
+        LockedBook.Message fromBob = new LockedBook.Message();
+        fromBob.ts = 110;
+        fromBob.senderMemberId = 8;
+        fromBob.text = "copy";
+        fromBob.status = "received";
+        LockedBook.Message fromCarol = new LockedBook.Message();
+        fromCarol.ts = 120;
+        fromCarol.senderMemberId = 9;
+        fromCarol.text = "hi all";
+        fromCarol.status = "received";
+        g2.messages.addAll(java.util.Arrays.asList(
+                own, fromBob, fromCarol));
+        check("book mute toggle + visible hides sender only",
+                book2.toggleMute("member:8")
+                && book2.isMuted("member:8")
+                && book2.visibleMessages(g2).size() == 2
+                && book2.visibleMessages(g2).contains(own)
+                && !book2.toggleMute("member:8")
+                && book2.visibleMessages(g2).size() == 3
+                && book2.toggleMute("Carol")
+                && book2.visibleMessages(g2).size() == 2
+                && !book2.toggleMute("bad,key"));
+        LockedBook.Message ownRelayed = new LockedBook.Message();
+        ownRelayed.ts = 100;
+        ownRelayed.senderMemberId = 7;
+        ownRelayed.text = "on my way";
+        ownRelayed.status = "relayed by server";
+        LockedBook.Message bobDup = new LockedBook.Message();
+        bobDup.ts = 110;
+        bobDup.senderMemberId = 8;
+        bobDup.text = "copy";
+        bobDup.status = "received";
+        LockedBook.Message older = new LockedBook.Message();
+        older.ts = 90;
+        older.senderMemberId = 9;
+        older.text = "earlier catch-up";
+        older.status = "received";
+        LockedBook.Message newer = new LockedBook.Message();
+        newer.ts = 130;
+        newer.senderMemberId = 8;
+        newer.text = "later catch-up";
+        newer.status = "received";
+        int added = book2.mergeCatchUp(g2, java.util.Arrays.asList(
+                newer, bobDup, ownRelayed, older, older));
+        check("book catch-up merge dedupes + sorts + upgrades",
+                added == 2
+                && g2.messages.size() == 5
+                && g2.messages.get(0).text.equals("earlier catch-up")
+                && g2.messages.get(4).text.equals("later catch-up")
+                && "relayed by server".equals(own.status)
+                && book2.mergeCatchUp(g2,
+                        java.util.Arrays.asList(bobDup)) == 0);
+        long safetyT0 = 1700000000000L;
+        check("book safety timer starts",
+                book2.safetyTimer.start(safetyT0, 3600000L));
+        LockedBook reloaded = LockedBook.deserialize(
+                book2.serialize());
+        check("book mute + safety + messages survive roundtrip",
+                reloaded.isMuted("carol")
+                && reloaded.safetyTimer.isActive()
+                && reloaded.safetyTimer.deadlineMs()
+                        == safetyT0 + 3600000L
+                && reloaded.groups.get("a1b2c3d4").messages.size()
+                        == 5
+                && reloaded.visibleMessages(
+                        reloaded.groups.get("a1b2c3d4")).size() == 3);
+        check("old book without mute/safety loads clean",
+                LockedBook.deserialize("{}").mutedKeys.isEmpty()
+                && !LockedBook.deserialize("{}").safetyTimer
+                        .isActive());
+
+
+        // Receipt ref matches one message only; messageId kept.
+        LockedBook receiptBook = new LockedBook();
+        LockedBook.Group rg = receiptBook.importBundle(slotBundle);
+        receiptBook.sealOutgoing(rg, "first note", 1700001000L);
+        receiptBook.sealOutgoing(rg, "second note", 1700001001L);
+        long firstId = rg.messages.get(0).messageId;
+        long secondId = rg.messages.get(1).messageId;
+        LockedBook receiptRestored = LockedBook.deserialize(
+                receiptBook.serialize());
+        check("outgoing messageId set + persisted",
+                firstId > 0 && secondId > firstId
+                && receiptRestored.groups.get(rg.tagHex)
+                        .messages.get(0).messageId == firstId
+                && receiptRestored.groups.get(rg.tagHex)
+                        .messages.get(1).messageId == secondId);
+        Logic.Receipt exact = new Logic.Receipt();
+        exact.ref = rg.tagHex + ":" + rg.memberId + ":" + firstId;
+        exact.status = "delivered";
+        exact.epochSeconds = 1700001100L;
+        int pendingBefore = receiptBook.pending.size();
+        check("verified receipt marks only exact ref message",
+                receiptBook.applyVerifiedReceipt(exact)
+                && rg.messages.get(0).status.startsWith("delivered")
+                && "waiting".equals(rg.messages.get(1).status)
+                && receiptBook.pending.size() == pendingBefore - 1
+                && receiptBook.pending.stream().allMatch(
+                        p -> p.messageId == secondId));
+        Logic.Receipt wrongMember = new Logic.Receipt();
+        wrongMember.ref = rg.tagHex + ":99:" + secondId;
+        wrongMember.status = "delivered";
+        Logic.Receipt wrongId = new Logic.Receipt();
+        wrongId.ref = rg.tagHex + ":" + rg.memberId + ":999999";
+        wrongId.status = "delivered";
+        Logic.Receipt wrongTag = new Logic.Receipt();
+        wrongTag.ref = "deadbeef:" + rg.memberId + ":" + secondId;
+        wrongTag.status = "delivered";
+        check("receipt wrong member/id/tag changes nothing",
+                !receiptBook.applyVerifiedReceipt(wrongMember)
+                && !receiptBook.applyVerifiedReceipt(wrongId)
+                && !receiptBook.applyVerifiedReceipt(wrongTag)
+                && "waiting".equals(rg.messages.get(1).status)
+                && receiptBook.pending.size() == pendingBefore - 1);
+
+        // Restricted catch-up: request is Pending only, reply
+        // merges and is never filed as chat text.
+        LockedBook catchBook = new LockedBook();
+        LockedBook.Group cg = catchBook.importBundle(slotBundle);
+        catchBook.sealOutgoing(cg, "already here", 1700002000L);
+        long ownId = cg.messages.get(0).messageId;
+        int msgsBefore = cg.messages.size();
+        java.util.List<LockedBook.Pending> catchPending =
+                catchBook.sealCatchUpRequest(cg, 1700002001L);
+        java.util.List<LockedBook.Pending> catchPending2 =
+                catchBook.sealCatchUpRequest(cg, 1700002002L);
+        LockedBook freshBook = new LockedBook();
+        LockedBook.Group freshGroup =
+                freshBook.importBundle(slotBundle);
+        check("first catch-up request is exactly MLGCATCH1:0:",
+                freshBook.sealCatchUpRequest(freshGroup,
+                        1700002000L).get(0).text
+                        .equals("MLGCATCH1:0:")
+                && freshGroup.messages.isEmpty());
+        check("catch-up request pending only, no local message, "
+                        + "repeat tap allowed",
+                catchPending.size() == 1
+                && catchPending2.size() == 1
+                && catchPending.get(0).text.equals(
+                        "MLGCATCH1:1700002000:" + ownId)
+                && cg.messages.size() == msgsBefore);
+        try {
+            java.security.KeyPair pair = java.security.KeyPairGenerator
+                    .getInstance("Ed25519").generateKeyPair();
+            byte[] encodedPub = pair.getPublic().getEncoded();
+            byte[] rawPub = Arrays.copyOfRange(encodedPub,
+                    encodedPub.length - 32, encodedPub.length);
+            cg.serverPublicKey = rawPub;
+            catchBook.serverPublicKey = rawPub;
+            String reply = "MLGCATCHR1:{\"group_tag\":\""
+                    + cg.tagHex + "\",\"messages\":["
+                    + "{\"id\":501,\"ts\":1700001900,"
+                    + "\"sender_member_id\":8,\"sender\":\"Bob\","
+                    + "\"text\":\"missed one\"},"
+                    + "{\"id\":502,\"ts\":1700001950,"
+                    + "\"sender_member_id\":8,\"sender\":\"Bob\","
+                    + "\"text\":\"missed two\","
+                    + "\"truncated\":true}],"
+                    + "\"has_more\":true,\"next_after_ts\":1700001950,"
+                    + "\"next_after_id\":502}";
+            LockedBook.Incoming last = LockedBook.Incoming.IGNORED;
+            long counter = 900;
+            for (String env : signedDownlinkParts(pair, cg, 0,
+                    1700002100L, 777, reply, counter)) {
+                last = catchBook.onEnvelope(env, 1700002100L);
+                counter++;
+            }
+            check("signed catch-up reply merges, not filed as text",
+                    last == LockedBook.Incoming.FILED
+                    && cg.messages.size() == msgsBefore + 2
+                    && cg.messages.stream().anyMatch(
+                            m -> m.text.equals("missed one")
+                                    && m.messageId == 501)
+                    && cg.messages.stream().noneMatch(
+                            m -> m.text.startsWith("MLGCATCH"))
+                    && cg.notice.contains("More waiting")
+                    && cg.notice.contains("1700001950:502")
+                    && cg.notice.contains("truncated")
+                    && cg.messages.stream().anyMatch(
+                            m -> m.messageId == 502
+                                    && m.status.contains(
+                                            "truncated")));
+            // A member-sent catch-up reply is dropped.
+            int sizeBeforeFake = cg.messages.size();
+            for (String env : signedDownlinkParts(pair, cg, 8,
+                    1700002200L, 778,
+                    "MLGCATCHR1:{\"messages\":[{\"ts\":1700002150,"
+                            + "\"sender_member_id\":8,\"id\":503,"
+                            + "\"text\":\"fake missed\"}]}",
+                    950)) {
+                catchBook.onEnvelope(env, 1700002200L);
+            }
+            check("member-sent catch-up reply dropped",
+                    cg.messages.size() == sizeBeforeFake
+                    && cg.messages.stream().noneMatch(
+                            m -> m.text.equals("fake missed")));
+            // Own relay matches by messageId, not identical text.
+            LockedBook relayBook = new LockedBook();
+            LockedBook.Group relayGroup =
+                    relayBook.importBundle(slotBundle);
+            relayGroup.serverPublicKey = rawPub;
+            relayBook.serverPublicKey = rawPub;
+            relayBook.sealOutgoing(relayGroup, "same words",
+                    1700003000L);
+            relayBook.sealOutgoing(relayGroup, "same words",
+                    1700003100L);
+            long relayFirstId =
+                    relayGroup.messages.get(0).messageId;
+            long relaySecondId =
+                    relayGroup.messages.get(1).messageId;
+            LockedBook.Incoming relayResult =
+                    LockedBook.Incoming.IGNORED;
+            // Downlink messageId carries the second message's id
+            // (server echoes the uplink id it relayed).
+            for (String env : signedDownlinkParts(pair, relayGroup,
+                    relayGroup.memberId, 1700003100L,
+                    relaySecondId, "same words", 1200)) {
+                relayResult = relayBook.onEnvelope(
+                        env, 1700003200L);
+            }
+            check("own relay matches exact messageId only",
+                    relayResult == LockedBook.Incoming.OWN_RELAY
+                    && relayFirstId != relaySecondId
+                    && "waiting".equals(
+                            relayGroup.messages.get(0).status)
+                    && "relayed by server".equals(
+                            relayGroup.messages.get(1).status)
+                    && relayGroup.messages.size() == 2);
+        } catch (java.security.GeneralSecurityException e) {
+            throw new AssertionError("catch-up signing: " + e);
+        }
+
         System.out.println("LockedChecks: " + passed + " passed");
+    }
+
+
+    // Signed downlink part envelopes for a whole text, signed
+    // the way the server signs: Ed25519 over
+    // "mlg2/downlink" || header || nonce || ciphertext, with
+    // the signature appended after the ciphertext.
+    private static java.util.List<String> signedDownlinkParts(
+            java.security.KeyPair pair, LockedBook.Group group,
+            int senderMemberId, long timestamp, long messageId,
+            String text, long firstCounter)
+            throws java.security.GeneralSecurityException {
+        byte[] whole = text.getBytes(StandardCharsets.UTF_8);
+        int count = Math.max(1,
+                (whole.length + Mlg1.MAX_DOWNLINK_CHUNK - 1)
+                        / Mlg1.MAX_DOWNLINK_CHUNK);
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            int off = i * Mlg1.MAX_DOWNLINK_CHUNK;
+            int take = Math.min(Mlg1.MAX_DOWNLINK_CHUNK,
+                    whole.length - off);
+            byte[] plain = new byte[12 + take];
+            plain[0] = (byte) (senderMemberId >> 8);
+            plain[1] = (byte) senderMemberId;
+            plain[2] = (byte) (timestamp >> 24);
+            plain[3] = (byte) (timestamp >> 16);
+            plain[4] = (byte) (timestamp >> 8);
+            plain[5] = (byte) timestamp;
+            plain[6] = (byte) (messageId >> 24);
+            plain[7] = (byte) (messageId >> 16);
+            plain[8] = (byte) (messageId >> 8);
+            plain[9] = (byte) messageId;
+            plain[10] = (byte) i;
+            plain[11] = (byte) count;
+            System.arraycopy(whole, off, plain, 12, take);
+            String sealed = Mlg1.seal(Mlg1.KIND_DOWNLINK,
+                    Mlg1.hexDecode(group.tagHex), 0, group.epoch,
+                    firstCounter + i,
+                    Mlg1.downlinkKey(group.groupKey,
+                            Mlg1.hexDecode(group.tagHex),
+                            group.epoch),
+                    plain);
+            byte[] raw = Mlg1.b85Decode(
+                    sealed.substring(Mlg1.PREFIX.length()));
+            java.security.Signature signer =
+                    java.security.Signature.getInstance("Ed25519");
+            signer.initSign(pair.getPrivate());
+            signer.update("mlg2/downlink".getBytes(
+                    StandardCharsets.UTF_8));
+            signer.update(raw);
+            byte[] sig = signer.sign();
+            byte[] joined = Arrays.copyOf(raw,
+                    raw.length + sig.length);
+            System.arraycopy(sig, 0, joined, raw.length,
+                    sig.length);
+            out.add(Mlg1.PREFIX + Mlg1.b85Encode(joined));
+        }
+        return out;
     }
 
     private static boolean base85Roundtrip() {

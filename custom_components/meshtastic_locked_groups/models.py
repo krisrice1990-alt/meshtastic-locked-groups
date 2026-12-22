@@ -42,6 +42,13 @@ class Member:
     # (members from before this field get one first show on upgrade).
     bundle_shown_at: int = 0
     bundle_shown_by: str = ""
+    # Join floor for catch-up history: a member only ever receives
+    # history at epoch >= joined_epoch with ts >= joined_at (the
+    # same second they joined counts, e.g. the admin-joined notice).
+    # 0 = legacy member saved before these fields; Group.from_dict
+    # migrates those conservatively to (now, current epoch).
+    joined_at: int = 0
+    joined_epoch: int = 0
 
     def check_and_record_counter(self, counter: int) -> bool:
         """Return False for a replayed or ancient counter."""
@@ -67,6 +74,8 @@ class Member:
             "seen_counters": self.seen_counters,
             "bundle_shown_at": self.bundle_shown_at,
             "bundle_shown_by": self.bundle_shown_by,
+            "joined_at": self.joined_at,
+            "joined_epoch": self.joined_epoch,
         }
 
     @classmethod
@@ -82,6 +91,8 @@ class Member:
             seen_counters=[int(c) for c in data.get("seen_counters", [])],
             bundle_shown_at=int(data.get("bundle_shown_at", 0)),
             bundle_shown_by=str(data.get("bundle_shown_by", "")),
+            joined_at=int(data.get("joined_at", 0) or 0),
+            joined_epoch=int(data.get("joined_epoch", 0) or 0),
         )
 
 
@@ -140,10 +151,17 @@ class Group:
         self, name: str, node_id: int | None = None, user_id: str | None = None,
         role: str = "worker",
     ) -> Member:
+        # Every add path (creator, public accept/invite, restricted
+        # add, break-glass, private chat) funnels through here, so
+        # the join floor is stamped here, at the group's current
+        # epoch.  Callers that rotate before adding (restricted /
+        # invite / break-glass) therefore floor at the new epoch.
         member_id = max(self.members, default=0) + 1
         member = Member(member_id=member_id, name=name,
                         secret=protocol.new_key(), node_id=node_id,
-                        user_id=user_id, role=role)
+                        user_id=user_id, role=role,
+                        joined_at=int(time.time()),
+                        joined_epoch=self.epoch)
         self.members[member_id] = member
         return member
 
@@ -238,6 +256,8 @@ class Group:
                     "user_id": m.user_id,
                     "role": m.role,
                     "revoked": m.revoked,
+                    "joined_at": m.joined_at,
+                    "joined_epoch": m.joined_epoch,
                 }
                 for m in sorted(self.members.values(), key=lambda m: m.member_id)
             ],
@@ -306,6 +326,13 @@ class Group:
         group.epoch_keys = epoch_keys
         for member_data in data.get("members", []):
             member = Member.from_dict(member_data)
+            if not member.joined_at or not member.joined_epoch:
+                # Legacy member from before the join floor existed:
+                # conservative migration -- no history from before
+                # this load, at the current epoch.  Persisted on
+                # the next save, so the floor only moves once.
+                member.joined_at = int(time.time())
+                member.joined_epoch = group.epoch
             group.members[member.member_id] = member
         return group
 

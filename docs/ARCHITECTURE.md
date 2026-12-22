@@ -20,8 +20,8 @@ direct message: `to.node` is the destination node number.
   entity), `ack`, `sent_by`, `reply_id`, `is_reaction`.
 - Upstream Mesh Chat history is per channel/node and visible to
   whoever may use the chat; locked groups must not live there. This
-  integration keeps its own sealed per-group history and creates no
-  entities.
+  integration keeps its own sealed per-group history and creates
+  only the two web-setup switch entities (no group/message data).
 
 ## Gap list status
 
@@ -29,7 +29,8 @@ direct message: `to.node` is the destination node number.
    Uplink envelopes open only with the member credential; sorted by
    group tag into that group's history; relayed locked to the group.
 2. **Lock each group inside HA** — built for the HA
-   surface: no entities, admin-only services + local setup page, event carries
+   surface: only web-setup switch entities, admin-only services +
+   local setup page, event carries
    ids only, history sealed per group. Home Assistant admin/backup
    access still reads everything; that is inherent to HA holding keys.
 3. **Emergency listen-only for the public** — partial, by physics.
@@ -195,3 +196,46 @@ whole-message cap 608 bytes / 16 parts; public 200, emergency
 102 unchanged.
 
 Admin break-glass: silent generic management of Public Access chats is refused. An admin may join one only through the dedicated logged action/service with a reason members see; the key rotates before joining (future messages only), a system notice is relayed to the chat, and leaving rotates again.
+
+## Admin/head setup over mesh (v0.6.1 / app v1.36)
+
+`admin_*` ops ride the same sealed MPA1 control channel as Public
+Access, proof-gated by the account secret with a single-use nonce
+(replay refused), replies Ed25519-signed and sealed, capped to the
+existing 24-frame / 72-byte control budget; lists page 6 at a time
+with an offset cursor and shrink further to fit the cap. Proof
+alone grants nothing: a server-side binding (admin all, head own
+body, deputy reduced) created by claiming a one-time 15-minute code
+(hash only stored; issued by top admin on the local setup page, or
+admin/head for their own body) is checked on every op. Bindings
+expire in 90 days, are revocable, are tied to the account secret by
+hash, and die with the account. Claim lockout 5/15 min; admin rate
+limit 30/min/account. Ops: claim/whoami/unbind, issue/revoke code,
+revoke binding, paged lists (pending bodies, bodies, chats,
+members, accounts username/status/counts only, pending deletes,
+backups, bindings, claim-code metadata), counts-only diagnostics,
+approve/reject/suspend body, set body channel, transport/plain
+relay toggles, pending-delete approve/reject/cancel, backup
+restore/purge, account disable/enable/delete/reset-login/restore,
+create body/room/private chat, rename, delete room/body request
+(admin deletes, head requests), end private, add/remove member,
+set role, rotate, provision bundle. No reply carries message
+content, passwords, verifiers, account secrets, or group keys,
+except a provisioning bundle / fresh claim code shown once to a
+proof-gated admin/head (cap-checked before the shown-once claim, so
+an oversized bundle is refused, not burned). Web setup page stays
+local and optional. No internet path; no HA password over mesh.
+Labels exact: **Public Access** / **Private organizations**. You
+need both: you cannot use the integration without the app.
+
+Web setup settings: `web_setup_enabled` (default on) and
+`web_remote_access` (default off) are enforced in http_views on
+every setup page/action request from the actual peer address
+(request.remote; forwarded-for headers never read). Off refuses
+all web endpoints, mesh setup unaffected; remote off is
+loopback/private/link-local only; remote on still requires HA
+admin/head auth. Admin-only changes via setup page, app mesh op
+`admin_set_web_setup`, options flow, `set_web_setup` HA service
+(admin/automation, enabled/remote fields), and two switch
+entities (the only entities; state reflects the persisted setting).
+Persisted in entry options, audited, diagnostics flags only.

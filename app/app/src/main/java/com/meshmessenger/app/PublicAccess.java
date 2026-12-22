@@ -45,7 +45,7 @@ public final class PublicAccess {
             + "- Private and locked messages are locked on the mesh. The admin does not read them as part of running the network.\n"
             + "- The public channel is public. Anybody in range with a Meshtastic radio can read it. Do not put private things there.\n"
             + "- Location is off unless you turn it on or attach it to a message. When you attach it, you choose exact, approximate (about 1 km), or area only (about 11 km).\n"
-            + "- Delete your account in the app (Delete my account) and your account and its keys are gone. Messages other people already received stay on their phones.\n"
+            + "- Delete your account in the app (Delete my account) and your account stops working right away; nobody has to approve it. A backup of the deleted account/chat is kept on the Home Assistant computer (kept 30 days, then auto-purged with its keys and sealed history) so the admin can restore an accidental delete, or purge the backup and its sealed history for good. Messages other people already received stay on their phones.\n"
             + "\n"
             + "## Chat rules\n"
             + "\n"
@@ -60,6 +60,7 @@ public final class PublicAccess {
             + "\n"
             + "- The admin cannot silently join a private chat.\n"
             + "- If the admin needs to join a private chat, they must type a reason. It is logged, members see that the admin joined and the reason, and the admin only sees messages from then on, not past messages.\n"
+            + "- Admin/head setup can be done in the app over the mesh. A Public Access account alone grants no role: the admin/head gives a one-time claim code (expires in 15 minutes, works once), the person claims it in the app, and the role is bound on the server to that account. Head/deputy roles cover their own body only. Bindings expire and can be revoked. No Home Assistant password ever travels over the mesh, and the web setup page stays local and optional.\n"
             + "\n"
             + "## Emergency channel\n"
             + "\n"
@@ -75,7 +76,8 @@ public final class PublicAccess {
             + "\n"
             + "- Mesh range and delivery are not guaranteed. Radios, hills, weather, and a busy mesh all affect it.\n"
             + "- Even when a message is locked, radio metadata is visible: that a radio sent something, and roughly when. Locked hides the words, not the sending.\n"
-            + "- This software is provided as-is, with no warranty.\n";
+            + "- This software is provided as-is, with no warranty.\n"
+            + "- Location is shared only when you tap share. SOS is not 911.\n";
 
     // Signup agree gate: no tick, no account.
     public static String signupAgreeProblem(boolean agreed) {
@@ -308,7 +310,11 @@ public final class PublicAccess {
         if (book.publicUsername.isEmpty() || book.accountSecret == null) {
             return "Log in first.";
         }
-        String nonce = hex(randomBytes(8));
+        // Timestamped nonce: the server only accepts proofs
+        // inside a 7-day window and remembers every nonce in
+        // that window, so captured frames cannot be replayed.
+        String nonce = (System.currentTimeMillis() / 1000L)
+                + "." + hex(randomBytes(8));
         String payload = "{\"op\":\"" + op + "\",\"username\":\""
                 + JsonMini.jsonEscape(book.publicUsername)
                 + "\",\"nonce\":\"" + nonce + "\",\"proof\":\""
@@ -415,9 +421,24 @@ public final class PublicAccess {
         }
         book.serverPublicKey = signingKey;
         String error = JsonMini.jsonString(result, "error");
+        String earlyOp = JsonMini.jsonString(result, "op");
         if (!error.isEmpty()) {
             book.publicStatus = error;
+            if (earlyOp.startsWith("admin_")) {
+                book.meshAdminStatus = error;
+                if ("no_binding".equals(
+                        JsonMini.jsonString(result, "code"))) {
+                    // Role revoked/expired server-side: the admin
+                    // entry disappears until a new claim.
+                    book.meshRole = "";
+                    book.meshRoleBody = "";
+                    book.meshAdminReply = "";
+                }
+            }
             return true;
+        }
+        if (earlyOp.startsWith("admin_")) {
+            return applyAdminReply(book, result);
         }
         String xKey = JsonMini.jsonString(result, "x_public_key");
         if (!xKey.isEmpty()) {
@@ -451,8 +472,108 @@ public final class PublicAccess {
         if (!secret.isEmpty()) {
             book.accountSecret = Base64.getDecoder().decode(secret);
         }
+        String op = JsonMini.jsonString(result, "op");
+        if ("catch_up".equals(op)) {
+            return applyCatchUp(book, result);
+        }
+        if ("loc_poll".equals(op)) {
+            StringBuilder sb = new StringBuilder("Last seen:");
+            for (String obj : objectsIn(result, "roster")) {
+                sb.append("\n").append(
+                        JsonMini.jsonString(obj, "name"))
+                        .append(" — ").append(
+                                JsonMini.jsonString(obj, "status"));
+            }
+            book.publicStatus = sb.toString();
+            return true;
+        }
+        if ("loc_share".equals(op) || "safety_checkin".equals(op)
+                || "ha_command".equals(op)) {
+            book.publicStatus = "Done over the mesh.";
+            return true;
+        }
         applySync(book, result);
         book.publicStatus = "Logged in as " + book.publicUsername + ".";
+        return true;
+    }
+
+    // Public catch-up reply, same wire shape as restricted:
+    // {group_tag, messages[{id, ts, sender_member_id, sender,
+    // text, truncated?}], next_after_ts, next_after_id,
+    // has_more} -- or a rate-limit error, shown plainly and
+    // adding nothing.
+    static boolean applyCatchUp(LockedBook book, String result) {
+        String error = JsonMini.jsonString(result, "error");
+        if (!error.isEmpty()) {
+            book.publicStatus = error;
+            return true;
+        }
+        LockedBook.Group group = book.groups.get(
+                JsonMini.jsonString(result, "group_tag"));
+        if (group == null) {
+            book.publicStatus = "Catch-up reply for a chat that "
+                    + "is not on this phone. Nothing added.";
+            return true;
+        }
+        java.util.List<LockedBook.Message> incoming =
+                new java.util.ArrayList<>();
+        for (String obj : objectsIn(result, "messages")) {
+            LockedBook.Message m = new LockedBook.Message();
+            m.ts = JsonMini.jsonLong(obj, "ts",
+                    JsonMini.jsonLong(obj, "timestamp", 0));
+            m.text = JsonMini.jsonString(obj, "text");
+            m.messageId = JsonMini.jsonLong(obj, "message_id",
+                    JsonMini.jsonLong(obj, "id", 0));
+            long senderId = JsonMini.jsonLong(
+                    obj, "sender_member_id",
+                    JsonMini.jsonLong(obj, "member_id", 0));
+            String sender = JsonMini.jsonString(obj, "sender");
+            if (senderId > 0) {
+                m.senderMemberId = (int) senderId;
+            } else {
+                for (java.util.Map.Entry<Integer, String> e
+                        : group.memberNames.entrySet()) {
+                    if (e.getValue().equalsIgnoreCase(sender)) {
+                        m.senderMemberId = e.getKey();
+                    }
+                }
+            }
+            m.outgoing = (senderId > 0
+                    && senderId == group.memberId)
+                    || sender.equalsIgnoreCase(book.publicUsername);
+            String status = JsonMini.jsonString(obj, "status");
+            m.status = !status.isEmpty() ? status
+                    : m.outgoing ? "relayed by server" : "caught up";
+            if (obj.contains("\"truncated\":true")
+                    || JsonMini.jsonLong(obj, "truncated", 0) == 1) {
+                m.status = m.status + " (truncated)";
+            }
+            if (m.senderMemberId > 0 && !sender.isEmpty()) {
+                group.memberNames.putIfAbsent(
+                        m.senderMemberId, sender);
+            }
+            if (!m.text.isEmpty()) {
+                incoming.add(m);
+            }
+        }
+        int added = book.mergeCatchUp(group, incoming);
+        boolean hasMore = result.contains("\"has_more\":true")
+                || JsonMini.jsonLong(result, "has_more", 0) == 1;
+        long nextTs = JsonMini.jsonLong(result, "next_after_ts",
+                JsonMini.jsonLong(result, "next_cursor_ts",
+                        JsonMini.jsonLong(result, "after_ts", 0)));
+        long nextId = JsonMini.jsonLong(result, "next_after_id",
+                JsonMini.jsonLong(result, "next_cursor_id",
+                        JsonMini.jsonLong(result, "after_id", 0)));
+        book.publicStatus = "Catch-up: " + added
+                + " missed message(s) added."
+                + (hasMore
+                        ? " More waiting \u2014 tap Catch up again."
+                                + (nextTs > 0
+                                        ? " (next cursor " + nextTs
+                                                + ":" + nextId + ")"
+                                        : "")
+                        : "");
         return true;
     }
 
@@ -468,12 +589,173 @@ public final class PublicAccess {
         return out;
     }
 
+    // Admin/head setup reply (already signature-verified above).
+    // A provisioning bundle or freshly issued claim code is the one
+    // shown-once exception: it goes to memory-only fields and is
+    // stripped from the stored reply, so it never persists.
+    static boolean applyAdminReply(LockedBook book, String result) {
+        if (result.contains("\"mesh_role\":")) {
+            book.meshRole = JsonMini.jsonString(result, "mesh_role");
+            book.meshRoleBody = JsonMini.jsonString(
+                    result, "mesh_role_body");
+        }
+        String bundle = extractObject(result, "provisioning_bundle");
+        String claimCode = JsonMini.jsonString(result, "claim_code");
+        if (!bundle.isEmpty()) {
+            book.meshAdminOnceLabel =
+                    "Provisioning bundle \u2014 shown once. Give it "
+                    + "only to that member, then tap Clear.";
+            book.meshAdminOnceText = bundle;
+        } else if (!claimCode.isEmpty()) {
+            book.meshAdminOnceLabel =
+                    "Claim code \u2014 shown once. Give it only to "
+                    + "that person; it expires in 15 minutes.";
+            book.meshAdminOnceText = claimCode;
+        }
+        book.meshAdminReply = stripOnceSecrets(result);
+        String summary = adminSummary(result);
+        book.meshAdminStatus = summary;
+        book.publicStatus = summary;
+        return true;
+    }
+
+    static String adminSummary(String result) {
+        String message = JsonMini.jsonString(result, "message");
+        if (!message.isEmpty()) {
+            return message;
+        }
+        String kind = JsonMini.jsonString(result, "kind");
+        if (!kind.isEmpty() && result.contains("\"items\":")) {
+            int shown = objectsIn(result, "items").size();
+            long total = JsonMini.jsonLong(result, "total", shown);
+            boolean more = result.contains("\"has_more\":true");
+            return kind.replace('_', ' ') + ": " + shown
+                    + " shown of " + total
+                    + (more ? " \u2014 tap Next page for more" : "");
+        }
+        if (result.contains("\"pending_bodies\":")
+                || result.contains("\"public_accounts\":")) {
+            return "Diagnostics (counts only): bodies "
+                    + JsonMini.jsonLong(result, "bodies", 0)
+                    + ", chats " + JsonMini.jsonLong(result, "chats", 0)
+                    + ", members "
+                    + JsonMini.jsonLong(result, "members", 0)
+                    + ", Public Access accounts "
+                    + JsonMini.jsonLong(result, "public_accounts", 0)
+                    + ", waiting approval "
+                    + JsonMini.jsonLong(result, "pending_bodies", 0)
+                    + ", delete requests "
+                    + JsonMini.jsonLong(
+                            result, "pending_delete_requests", 0)
+                    + ", backups "
+                    + JsonMini.jsonLong(result, "deleted_backups", 0)
+                    + ". Plain relay "
+                    + (result.contains(
+                            "\"plain_channel_relay\":true")
+                            ? "on" : "off")
+                    + ". Web setup page "
+                    + (result.contains(
+                            "\"web_setup_enabled\":false")
+                            ? "off" : "on")
+                    + ", remote access "
+                    + (result.contains(
+                            "\"web_remote_access\":true")
+                            ? "on" : "off (local only)") + ".";
+        }
+        if (result.contains("\"web_setup_enabled\":")
+                && result.contains("\"web_remote_access\":")) {
+            return "Web setup page "
+                    + (result.contains(
+                            "\"web_setup_enabled\":true")
+                            ? "on" : "off")
+                    + ", remote access "
+                    + (result.contains(
+                            "\"web_remote_access\":true")
+                            ? "on" : "off (local network only)")
+                    + ".";
+        }
+        String limit = JsonMini.jsonString(result, "limit");
+        String status = JsonMini.jsonString(result, "status");
+        String name = JsonMini.jsonString(result, "name");
+        StringBuilder sb = new StringBuilder("Done over the mesh.");
+        if (!name.isEmpty()) {
+            sb.append(' ').append(name);
+        }
+        if (!status.isEmpty()) {
+            sb.append(" \u2014 ").append(status);
+        }
+        if (!limit.isEmpty()) {
+            sb.append(' ').append(limit);
+        }
+        String next = JsonMini.jsonString(result, "next");
+        if (!next.isEmpty()) {
+            sb.append(' ').append(next);
+        }
+        return sb.toString();
+    }
+
+    // Exact JSON object text for "key":{...}, or "".
+    static String extractObject(String json, String key) {
+        int at = json.indexOf("\"" + key + "\":");
+        if (at < 0) {
+            return "";
+        }
+        int start = json.indexOf('{', at);
+        if (start < 0) {
+            return "";
+        }
+        int depth = 0;
+        boolean inString = false;
+        for (int j = start; j < json.length(); j++) {
+            char c = json.charAt(j);
+            if (inString) {
+                if (c == '\\') {
+                    j++;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+            } else if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return json.substring(start, j + 1);
+                }
+            }
+        }
+        return "";
+    }
+
+    static String stripOnceSecrets(String result) {
+        String out = result;
+        String bundle = extractObject(out, "provisioning_bundle");
+        if (!bundle.isEmpty()) {
+            out = out.replace(bundle, "null");
+        }
+        String code = JsonMini.jsonString(out, "claim_code");
+        if (!code.isEmpty()) {
+            out = out.replace(
+                    "\"claim_code\":\"" + code + "\"",
+                    "\"claim_code\":\"\"");
+        }
+        return out;
+    }
+
     // Server confirmed self-delete: wipe the local Public Access
     // sign-in, account secret, contacts/requests, and public
     // chats from this phone. Restricted locked groups stay.
     static void applyDeletedAccount(LockedBook book) {
         book.publicUsername = "";
         book.accountSecret = null;
+        book.meshRole = "";
+        book.meshRoleBody = "";
+        book.meshAdminReply = "";
+        book.meshAdminOnceLabel = "";
+        book.meshAdminOnceText = "";
         book.publicContacts.clear();
         book.publicBlocked.clear();
         book.publicRequestsIn.clear();
@@ -488,6 +770,14 @@ public final class PublicAccess {
         String username = JsonMini.jsonString(result, "username");
         if (!username.isEmpty()) {
             book.publicUsername = username;
+        }
+        if (result.contains("\"mesh_role\":")) {
+            book.meshRole = JsonMini.jsonString(result, "mesh_role");
+            book.meshRoleBody = JsonMini.jsonString(
+                    result, "mesh_role_body");
+            if (book.meshRole.isEmpty()) {
+                book.meshAdminReply = "";
+            }
         }
         book.publicContacts = stringArray(result, "contacts");
         book.publicBlocked = stringArray(result, "blocked");
@@ -523,6 +813,7 @@ public final class PublicAccess {
             }
             LockedBook.Group group = book.importBundle(bundle);
             group.kind = JsonMini.jsonString(obj, "kind");
+            group.creator = JsonMini.jsonString(obj, "creator");
             String names = bundleJson.substring(
                     Math.max(0, bundleJson.indexOf("\"member_names\"")));
             Matcher m = Pattern.compile("\"(\\d+)\":\"([^\"]*)\"")

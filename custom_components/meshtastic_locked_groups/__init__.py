@@ -18,9 +18,10 @@ once on the local setup page (Home Assistant login, admin/head) and
 pasted into the app.  The sealed history store in HA is the record;
 the signed mesh downlink is the only way a member receives a locked
 message.  Internet/Starlink is backup backhaul only, for a node
-segment that drops off the mesh to reconnect to HA.  No entities are
-created, so group names and messages never appear in entity states
-that every Home Assistant user can see.
+segment that drops off the mesh to reconnect to HA.  The only
+entities are two switches for the web setup page settings (on/off,
+remote access); group names and messages never appear in entity
+states that every Home Assistant user can see.
 """
 
 from __future__ import annotations
@@ -31,8 +32,12 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
+import re
 import time
+import uuid
+from datetime import timedelta
 from typing import Any
 
 import voluptuous as vol
@@ -43,7 +48,14 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.storage import Store
 
 from . import access as access_mod
+from .backup import (
+    async_clear_snapshots,
+    async_restore_entity_customizations,
+    async_snapshot_entry,
+)
 from . import emoji_shortcodes as emoji_mod
+from . import features as feat_mod
+from .mesh_admin_ops import MeshAdminMixin
 from . import protocol
 from . import public_access as public_mod
 from .const import (
@@ -56,6 +68,15 @@ from .const import (
     CONF_PUBLIC_CHANNEL,
     CONF_TRANSPORT_CHANNEL,
     CONF_TRANSPORT_CHANNELS,
+    CONF_WEB_REMOTE_ACCESS,
+    CONF_WEB_SETUP_ENABLED,
+    CATCHUP_MAX_CONTROL_FRAMES,
+    CATCHUP_MAX_MESSAGES_PER_PAGE,
+    CATCHUP_MAX_SEALED_REPLY_BYTES,
+    CATCHUP_RATE_LIMIT,
+    CATCHUP_RATE_WINDOW_SECONDS,
+    CATCHUP_RESTRICTED_MAX_TEXT_BYTES,
+    CONTROL_FRAME_PAYLOAD_BYTES,
     DEFAULT_EMERGENCY_CHANNEL,
     DEFAULT_FALLBACK_CHANNELS,
     DEFAULT_HISTORY_SIZE,
@@ -63,8 +84,14 @@ from .const import (
     DEFAULT_PUBLIC_CHANNEL,
     DEFAULT_TRANSPORT_CHANNEL,
     DEFAULT_TRANSPORT_CHANNELS,
+    DEFAULT_WEB_REMOTE_ACCESS,
+    DEFAULT_WEB_SETUP_ENABLED,
     DOMAIN,
+    EVENT_DELETE_REQUEST,
     EVENT_MESSAGE,
+    OUTBOX_RETRY_INTERVAL_SECONDS,
+    SAFETY_TIMER_INTERVAL_SECONDS,
+    SOS_COALESCE_SECONDS,
     STORAGE_VERSION,
     UPSTREAM_SEND_SERVICE,
     UPSTREAM_TEXT_EVENT,
@@ -88,6 +115,18 @@ _LOGGER = logging.getLogger(__name__)
 # forms are accepted too; anything else set is a DM (fail closed).
 _BROADCAST_TO = {4294967295, "^all", "!ffffffff", "4294967295"}
 
+# Restricted catch-up request, sent by the app as a normal sealed
+# locked uplink text (no local message): MLGCATCH1:<after_ts>:<after_id>
+# after_id is empty for the first page.  The reply is one signed
+# group downlink text MLGCATCHR1:<json>, store_history=False.
+_CATCHUP_REQUEST_RE = re.compile(
+    r"^MLGCATCH1:(\d+)(?::([A-Za-z0-9_-]*))?$")
+_CATCHUP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{0,128}$")
+
+# Set in async_setup_entry from homeassistant.helpers.event (lazy so
+# offline tests can stub it); tests may monkeypatch this name.
+async_track_time_interval = None
+
 
 def _is_broadcast_to(to_node: Any) -> bool:
     if to_node is None:
@@ -97,7 +136,7 @@ def _is_broadcast_to(to_node: Any) -> bool:
     return to_node in _BROADCAST_TO
 
 
-class LockedGroupsManager:
+class LockedGroupsManager(MeshAdminMixin):
     """Holds groups, keys, and per-group sealed history."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -142,12 +181,43 @@ class LockedGroupsManager:
         # that channel and relayed back on the SAME slot.
         self.plain_channel_relay = bool(config.get(
             CONF_PLAIN_CHANNEL_RELAY, DEFAULT_PLAIN_CHANNEL_RELAY))
+        # Web setup page settings (admin): page on/off default ON,
+        # remote/internet access default OFF (local network only).
+        # Enforced server-side in http_views on every request;
+        # app setup over mesh is never affected by these.
+        self.web_setup_enabled = bool(config.get(
+            CONF_WEB_SETUP_ENABLED, DEFAULT_WEB_SETUP_ENABLED))
+        self.web_remote_access = bool(config.get(
+            CONF_WEB_REMOTE_ACCESS, DEFAULT_WEB_REMOTE_ACCESS))
+        self._web_setting_listeners: list = []
         self.groups: dict[bytes, Group] = {}
         self._state_store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.state")
         self._history_stores: dict[str, Store] = {}
         self._history: dict[str, list[dict[str, Any]]] = {}
         self.access = access_mod.AccessState()
         self.public = public_mod.PublicState()
+        # Delete requests from heads/users wait here for the top
+        # admin: nothing is deleted until the admin approves.
+        # Deleted bodies/chats/accounts (public and restricted)
+        # are backed up for 30 days so an accidental delete can
+        # be restored by the admin; then auto-purged with keys
+        # and sealed history.
+        self.pending_deletes: list[dict[str, Any]] = []
+        self.relay_blocklist: list[dict[str, Any]] = []
+        self.outbox: list[dict[str, Any]] = []
+        self.roster: dict[str, Any] = {}
+        self.safety_checkins: dict[str, Any] = {}
+        self.ha_command_admins: list[str] = []
+        # Admin/head setup over mesh: role bindings + one-time
+        # claim codes (hashes only), claim lockout, rate window.
+        self.mesh_bindings: list[dict[str, Any]] = []
+        self.mesh_claim_codes: list[dict[str, Any]] = []
+        self.mesh_claim_failures: dict[str, Any] = {}
+        self._mesh_admin_rate: dict[str, list[float]] = {}
+        self._repeat_seen: dict[tuple, float] = {}
+        self._catchup_rate: dict[tuple, list[float]] = {}
+        self._sos_seen: dict[Any, float] = {}
+        self.deleted_backups: list[dict[str, Any]] = []
         self._control_parts: dict[str, dict] = {}
         self.counters = {"failed_envelopes": 0, "replay_drops": 0,
                          "unknown_group": 0, "stale_epoch": 0,
@@ -160,7 +230,12 @@ class LockedGroupsManager:
                          "plain_rate_drops": 0,
                          "plain_own_drops": 0, "plain_dm_drops": 0,
                          "public_control_drops": 0,
-                         "public_blocked_drops": 0}
+                         "public_blocked_drops": 0,
+                         "sos_received": 0, "sos_coalesced_drops": 0,
+                         "catchup_rate_drops": 0, "catchup_replies": 0,
+                         "mesh_admin_ops": 0,
+                         "mesh_admin_refused": 0,
+                         "mesh_claim_failures": 0}
         # HA signing key: private seed only in HA storage, never in
         # bundles/diagnostics/logs/setup page.  Public key goes in
         # bundles + me payload so apps verify every relay.
@@ -175,17 +250,47 @@ class LockedGroupsManager:
         self._fallback_rebroadcast_at: dict[Any, float] = {}
         self._plain_relay_at: dict[Any, float] = {}
         self._plain_seen: dict[tuple, float] = {}
-        self._plain_relayed_wire: dict[tuple, float] = {}
 
     # -- persistence -----------------------------------------------------
 
     async def async_load(self) -> None:
         state = await self._state_store.async_load() or {}
+        legacy_join_floor = any(
+            not member_data.get("joined_at")
+            or not member_data.get("joined_epoch")
+            for group_data in state.get("groups", [])
+            for member_data in group_data.get("members", []))
         for group_data in state.get("groups", []):
             group = Group.from_dict(group_data)
             self.groups[group.tag] = group
         self.access = access_mod.AccessState.from_dict(state.get("access", {}))
         self.public = public_mod.PublicState.from_dict(state.get("public_access"))
+        self.pending_deletes = [
+            r for r in state.get("pending_deletes", [])
+            if isinstance(r, dict) and r.get("id")]
+        self.deleted_backups = [
+            b for b in state.get("deleted_backups", [])
+            if isinstance(b, dict) and b.get("id")]
+        self.relay_blocklist = [
+            b for b in state.get("relay_blocklist", [])
+            if isinstance(b, dict)]
+        self.outbox = [o for o in state.get("outbox", [])
+                       if isinstance(o, dict) and o.get("text")]
+        self.roster = dict(state.get("roster", {}))
+        self.safety_checkins = dict(state.get("safety_checkins", {}))
+        self.ha_command_admins = [
+            str(a) for a in state.get("ha_command_admins", [])]
+        mesh_admin_state = state.get("mesh_admin", {})
+        if isinstance(mesh_admin_state, dict):
+            self.mesh_bindings = [
+                b for b in mesh_admin_state.get("bindings", [])
+                if isinstance(b, dict) and b.get("id")]
+            self.mesh_claim_codes = [
+                c for c in mesh_admin_state.get("claim_codes", [])
+                if isinstance(c, dict) and c.get("id")]
+            failures = mesh_admin_state.get("claim_failures", {})
+            self.mesh_claim_failures = (
+                failures if isinstance(failures, dict) else {})
         saved_x = state.get("x25519_private_key")
         if saved_x:
             try:
@@ -200,6 +305,8 @@ class LockedGroupsManager:
              self._x_public_key) = protocol.new_x25519_keypair()
         self.counters.update(state.get("counters", {}))
         self.counters.pop("fallback_rebroadcasts", None)  # renamed plain_fallback_relays
+        for _key in [k for k in self.counters if "typing" in k]:
+            del self.counters[_key]  # typing removed; no state/counters
         saved_key = state.get("signing_private_key")
         if saved_key:
             try:
@@ -220,12 +327,73 @@ class LockedGroupsManager:
         await self._async_load_history("emergency")
         for slot in range(8):
             await self._async_load_history(f"channel_{slot}")
+        if await self._async_expire_deleted_backups():
+            await self.async_save_state()
+        elif legacy_join_floor:
+            # Pin the conservative legacy join floor so it does
+            # not move forward again on the next restart.
+            await self.async_save_state()
+
+    async def async_check_safety_timers(
+            self, now: float | None = None) -> int:
+        """Notify once per overdue safety check-in; return count.
+
+        Run periodically from async_setup_entry (and before state
+        saves, so the notified flag persists with the save).  A
+        timer that is merely overdue while nobody saves state or
+        sends a mesh message still notifies on the periodic tick.
+        """
+        moment = time.time() if now is None else float(now)
+        rows = [{"member_id": k, **v}
+                for k, v in self.safety_checkins.items()
+                if isinstance(v, dict) and v.get("enabled") is not False
+                and isinstance(v.get("interval_seconds"), (int, float))
+                and not isinstance(v.get("interval_seconds"), bool)
+                and v.get("interval_seconds", 0) > 0]
+        notified = 0
+        try:
+            overdue = feat_mod.overdue_checkins(
+                rows, now=moment, interval_seconds=3600)
+        except (TypeError, ValueError):
+            return 0
+        for status in overdue:
+            key = status.member_id
+            entry = self.safety_checkins.get(key, {})
+            if not entry or entry.get("notified"):
+                continue
+            try:
+                await self.hass.services.async_call(
+                    "persistent_notification", "create", {
+                        "title": "Safety check-in overdue",
+                        "message": "A safety check-in timer is "
+                                   "overdue. This is not 911.",
+                        "notification_id":
+                            "meshtastic_locked_groups_safety_"
+                            + str(key)},
+                    blocking=False)
+            except Exception:
+                continue  # retry on the next tick, not marked yet
+            entry["notified"] = True
+            notified += 1
+        return notified
 
     async def async_save_state(self) -> None:
+        await self._async_expire_deleted_backups()
+        await self.async_check_safety_timers()
         await self._state_store.async_save({
             "groups": [g.to_dict() for g in self.groups.values()],
             "access": self.access.to_dict(),
             "public_access": self.public.to_dict(),
+            "pending_deletes": self.pending_deletes,
+            "relay_blocklist": self.relay_blocklist,
+            "outbox": self.outbox, "roster": self.roster,
+            "safety_checkins": self.safety_checkins,
+            "ha_command_admins": self.ha_command_admins,
+            "mesh_admin": {
+                "bindings": self.mesh_bindings,
+                "claim_codes": self.mesh_claim_codes,
+                "claim_failures": self.mesh_claim_failures},
+            "deleted_backups": self.deleted_backups,
             "x25519_private_key": (
                 base64.b64encode(self._x_private_key).decode("ascii")
                 if self._x_private_key else None),
@@ -381,6 +549,7 @@ class LockedGroupsManager:
                 "only a pending body can be rejected; suspend a "
                 "live body instead")
         name = rooms[0].body_name or rooms[0].name
+        self._backup_deleted("delete_body", name, body_id, rooms)
         for room in rooms:
             self.groups.pop(room.tag, None)
             self._history.pop(room.tag_hex, None)
@@ -502,6 +671,53 @@ class LockedGroupsManager:
                    detail=f"enabled {self.plain_channel_relay}")
         await self.async_save_state()
         return {"plain_channel_relay": self.plain_channel_relay}
+
+    def web_access_allowed(self, source) -> tuple[bool, str]:
+        from .mesh_admin import web_access_decision
+        return web_access_decision(
+            self.web_setup_enabled, self.web_remote_access, source)
+
+    async def async_set_web_setup(
+            self, actor: str, is_admin: bool,
+            enabled: Any = None, remote: Any = None,
+            source: str = "") -> dict:
+        """Admin-only web setup page settings, from any surface:
+        setup page, app over mesh, HA service, switch entity, or
+        options flow (options reload).  Persisted in entry options
+        (settings backup carries them), audited, switch entities
+        notified.  Off refuses every web endpoint; mesh setup
+        keeps working.  Remote on still needs HA admin/head auth
+        on the action endpoint."""
+        if not is_admin:
+            raise Unauthorized
+        if enabled is None and remote is None:
+            raise HomeAssistantError(
+                "set enabled and/or remote")
+        if enabled is not None:
+            self.web_setup_enabled = bool(enabled)
+        if remote is not None:
+            self.web_remote_access = bool(remote)
+        try:
+            self.hass.config_entries.async_update_entry(
+                self.entry,
+                options={**self.entry.options,
+                         CONF_WEB_SETUP_ENABLED:
+                             self.web_setup_enabled,
+                         CONF_WEB_REMOTE_ACCESS:
+                             self.web_remote_access})
+        except Exception:
+            pass  # runtime values still apply until restart
+        self.audit(actor, "set_web_setup", source=source,
+                   detail=f"enabled {self.web_setup_enabled} "
+                          f"remote {self.web_remote_access}")
+        await self.async_save_state()
+        for listener in list(self._web_setting_listeners):
+            try:
+                listener()
+            except Exception:
+                pass
+        return {"web_setup_enabled": self.web_setup_enabled,
+                "web_remote_access": self.web_remote_access}
 
     async def async_set_body_channel(self, actor: str, is_admin: bool,
                                      body_id: str, slot: Any) -> dict:
@@ -865,19 +1081,433 @@ class LockedGroupsManager:
         await self.async_save_state()
         return {"name": group.name}
 
-    async def async_delete_room(self, actor: str, is_admin: bool,
-                                group: Group, source: str = "") -> dict:
-        self._require_restricted_group(group)
-        self._require(actor, is_admin, "delete_room", group)
+    # -- pending deletes: head/user asks, admin decides ----------------
+    # A head or user deleting their setup/body/chat does NOT delete
+    # anything.  The request waits in a queue, the admin is
+    # notified (setup-page banner + HA notification + event, no
+    # message content), and only an admin approval deletes.  A
+    # rejection leaves the body/chat exactly as it was.  Approved
+    # (and direct admin) deletes first back the body/chat up, so
+    # an accidental delete can be restored by the admin.  The
+    # queue and backups persist in the state store with the rest
+    # of the setup, so they survive restart and entry re-add.
+
+    _DELETE_KIND_LABELS = {
+        "delete_body": "body/setup",
+        "delete_room": "chat",
+        "end_private": "private chat",
+    }
+
+    def _backup_deleted(self, kind: str, name: str, body_id: str,
+                        groups: list[Group],
+                        extra: dict | None = None) -> dict:
+        backup = {
+            "id": uuid.uuid4().hex,
+            "kind": kind,
+            "name": name,
+            "body_id": body_id,
+            "deleted_at": int(time.time()),
+            "groups": [g.to_dict() for g in groups],
+            **(extra or {}),
+        }
+        self.deleted_backups.append(backup)
+        return backup
+
+    async def _async_notify_admin_delete(self, request: dict,
+                                         status: str) -> None:
+        # Event + HA notification carry ids/kind only: no names,
+        # no message content, no secrets.
+        payload = {
+            "request_id": request["id"],
+            "kind": request["kind"],
+            "target": request["target"],
+            "body_id": request["body_id"],
+            "requested_by": request["requested_by"],
+            "status": status,
+        }
+        try:
+            self.hass.bus.async_fire(EVENT_DELETE_REQUEST, payload)
+        except Exception:
+            pass
+        if status != "pending":
+            return
+        label = self._DELETE_KIND_LABELS.get(request["kind"], "chat")
+        try:
+            await self.hass.services.async_call(
+                "persistent_notification", "create", {
+                    "title": "Delete request waiting for approval",
+                    "message": (
+                        f"A {label} delete request is waiting in "
+                        "Meshtastic Locked Groups setup. Nothing "
+                        "is deleted until you approve it there."),
+                    "notification_id":
+                        f"meshtastic_locked_groups_delete_"
+                        f"{request['id']}",
+                }, blocking=False)
+        except Exception:
+            # Notification is best-effort; the queue + banner +
+            # event are the record.
+            pass
+
+    async def _async_request_delete(self, actor: str, kind: str,
+                                    target: str, name: str,
+                                    body_id: str,
+                                    source: str = "") -> dict:
+        for existing in self.pending_deletes:
+            if (existing["kind"] == kind
+                    and existing["target"] == target):
+                return {"pending_delete": True,
+                        "request_id": existing["id"],
+                        "status": "waiting_for_admin_approval",
+                        "message": "Delete already requested; "
+                                   "waiting for admin approval. "
+                                   "Nothing is deleted yet."}
+        request = {
+            "id": uuid.uuid4().hex,
+            "kind": kind,
+            "target": target,
+            "name": name,
+            "body_id": body_id,
+            "requested_by": actor,
+            "requested_at": int(time.time()),
+        }
+        self.pending_deletes.append(request)
+        self.audit(actor, "delete_requested", target=target,
+                   body_id=body_id, source=source, detail=kind)
+        await self.async_save_state()
+        await self._async_notify_admin_delete(request, "pending")
+        return {"pending_delete": True,
+                "request_id": request["id"],
+                "status": "waiting_for_admin_approval",
+                "message": "Delete requested. The admin must "
+                           "approve before anything is deleted; "
+                           "the admin has been notified."}
+
+    def pending_delete_payload(self, user_id: str | None,
+                               is_admin: bool) -> list[dict]:
+        rows = self.pending_deletes if is_admin else [
+            r for r in self.pending_deletes
+            if r["requested_by"] == (user_id or "")]
+        return [{
+            "request_id": r["id"], "kind": r["kind"],
+            "kind_label": self._DELETE_KIND_LABELS.get(
+                r["kind"], r["kind"]),
+            "target": r["target"], "name": r["name"],
+            "body_id": r["body_id"],
+            "requested_by": r["requested_by"],
+            "requested_at": r["requested_at"],
+        } for r in rows]
+
+    def deleted_backup_payload(self) -> list[dict]:
+        # Metadata only for the admin list: never group keys.
+        return [{
+            "backup_id": b["id"], "kind": b["kind"],
+            "name": b["name"], "body_id": b["body_id"],
+            "deleted_at": b["deleted_at"],
+            "expires_at": int(b["deleted_at"])
+            + self.DELETED_BACKUP_RETENTION_SECONDS,
+            "chats": len(b.get("groups", [])),
+        } for b in self.deleted_backups]
+
+    async def _execute_delete_room(self, actor: str, group: Group,
+                                   source: str = "") -> dict:
+        self._backup_deleted("delete_room", group.name,
+                             group.body_id or group.tag_hex, [group])
         for member in group.members.values():
             member.revoked = True
         group.ended = True
         await self.async_save_state()
         await self.async_rotate_group(group)
         self.audit(actor, "delete_room", target=group.tag_hex,
-                   body_id=group.body_id or group.tag_hex, source=source)
+                   body_id=group.body_id or group.tag_hex,
+                   source=source)
         await self.async_save_state()
-        return {"ended": True}
+        return {"ended": True, "deleted": True}
+
+    async def _execute_end_private(self, actor: str,
+                                   group: Group) -> dict:
+        self._backup_deleted("end_private", group.name,
+                             group.body_id or group.tag_hex, [group])
+        for member in group.members.values():
+            member.revoked = True
+        group.ended = True
+        await self.async_save_state()
+        await self.async_rotate_group(group)
+        self.audit(actor, "private_chat_ended",
+                   target=group.tag_hex,
+                   body_id=group.body_id or group.tag_hex)
+        await self.async_save_state()
+        return {"ended": True, "deleted": True}
+
+    async def _execute_delete_body(self, actor: str, body_id: str,
+                                   source: str = "") -> dict:
+        rooms = self.body_groups(body_id)
+        if not rooms:
+            raise HomeAssistantError("unknown body")
+        name = rooms[0].body_name or rooms[0].name
+        self._backup_deleted("delete_body", name, body_id, rooms)
+        for room in rooms:
+            self.groups.pop(room.tag, None)
+            self._history.pop(room.tag_hex, None)
+        self.audit(actor, "delete_body", target=body_id,
+                   body_id=body_id, source=source, detail=name)
+        await self.async_save_state()
+        return {"body_id": body_id, "deleted": True,
+                "groups_deleted": len(rooms)}
+
+    async def async_delete_body(self, actor: str, is_admin: bool,
+                                body_id: str,
+                                source: str = "") -> dict:
+        """Delete a whole body/setup.
+
+        Admin deletes (backed up first).  A head deleting their
+        own body only requests it: the admin must approve before
+        anything is deleted.
+        """
+        self._require_restricted_body(body_id)
+        rooms = self.body_groups(body_id)
+        if not rooms:
+            raise HomeAssistantError("unknown body")
+        if is_admin:
+            return await self._execute_delete_body(
+                actor, body_id, source=source)
+        if self.role_in_body(body_id, actor) != "head":
+            raise Unauthorized
+        return await self._async_request_delete(
+            actor, "delete_body", body_id,
+            rooms[0].body_name or rooms[0].name, body_id,
+            source=source)
+
+    async def async_approve_delete(self, actor: str, is_admin: bool,
+                                   request_id: str) -> dict:
+        if not is_admin:
+            raise Unauthorized
+        request = next((r for r in self.pending_deletes
+                        if r["id"] == request_id), None)
+        if request is None:
+            raise HomeAssistantError("unknown delete request")
+        kind, target = request["kind"], request["target"]
+        # Re-validate the target at approval time; a stale
+        # request (already gone/ended) is dropped, not executed.
+        if kind == "delete_body":
+            if not self.body_groups(target):
+                self.pending_deletes.remove(request)
+                await self.async_save_state()
+                raise HomeAssistantError(
+                    "that body is already gone; request dropped")
+            result = await self._execute_delete_body(actor, target)
+        elif kind in ("delete_room", "end_private"):
+            group = self.groups.get(bytes.fromhex(target)) \
+                if all(c in "0123456789abcdef" for c in target) \
+                else None
+            if group is None or group.ended:
+                self.pending_deletes.remove(request)
+                await self.async_save_state()
+                raise HomeAssistantError(
+                    "that chat is already gone; request dropped")
+            if kind == "delete_room":
+                result = await self._execute_delete_room(actor, group)
+            else:
+                result = await self._execute_end_private(actor, group)
+        else:
+            raise HomeAssistantError("unknown delete request kind")
+        self.pending_deletes.remove(request)
+        self.audit(actor, "delete_approved", target=target,
+                   body_id=request["body_id"], detail=kind)
+        await self.async_save_state()
+        await self._async_notify_admin_delete(request, "approved")
+        return {"approved": True, "request_id": request_id,
+                **result}
+
+    async def async_reject_delete(self, actor: str, is_admin: bool,
+                                  request_id: str) -> dict:
+        """Admin says no: request dropped, body/chat untouched."""
+        if not is_admin:
+            raise Unauthorized
+        request = next((r for r in self.pending_deletes
+                        if r["id"] == request_id), None)
+        if request is None:
+            raise HomeAssistantError("unknown delete request")
+        self.pending_deletes.remove(request)
+        self.audit(actor, "delete_rejected",
+                   target=request["target"],
+                   body_id=request["body_id"],
+                   detail=request["kind"])
+        await self.async_save_state()
+        await self._async_notify_admin_delete(request, "rejected")
+        return {"rejected": True, "request_id": request_id,
+                "message": "Delete rejected. Nothing was deleted; "
+                           "the body/chat is exactly as it was."}
+
+    async def async_cancel_delete_request(
+            self, actor: str, is_admin: bool,
+            request_id: str) -> dict:
+        request = next((r for r in self.pending_deletes
+                        if r["id"] == request_id), None)
+        if request is None:
+            raise HomeAssistantError("unknown delete request")
+        if not is_admin and request["requested_by"] != actor:
+            raise Unauthorized
+        self.pending_deletes.remove(request)
+        self.audit(actor, "delete_request_cancelled",
+                   target=request["target"],
+                   body_id=request["body_id"],
+                   detail=request["kind"])
+        await self.async_save_state()
+        return {"cancelled": True, "request_id": request_id}
+
+    async def async_restore_deleted(self, actor: str, is_admin: bool,
+                                    backup_id: str) -> dict:
+        """Admin restores an accidentally deleted body/chat/account
+        from its pre-delete backup."""
+        if not is_admin:
+            raise Unauthorized
+        await self._async_expire_deleted_backups()
+        backup = next((b for b in self.deleted_backups
+                       if b["id"] == backup_id), None)
+        if backup is None:
+            raise HomeAssistantError(
+                "unknown deleted backup (kept 30 days)")
+        if backup.get("kind") == "public_account":
+            result = await self._async_restore_public_account(backup)
+        else:
+            restored = []
+            for group_data in backup.get("groups", []):
+                group = Group.from_dict(group_data)
+                existing = self.groups.get(group.tag)
+                if existing is not None and not existing.ended:
+                    raise HomeAssistantError(
+                        "a live chat with that identity already "
+                        "exists; restore refused")
+                group.ended = False
+                restored.append(group)
+            for group in restored:
+                self.groups[group.tag] = group
+                await self._async_load_history(group.tag_hex)
+            result = {"chats_restored": len(restored)}
+        self.deleted_backups.remove(backup)
+        self.audit(actor, "deleted_restored", target=backup_id,
+                   body_id=backup["body_id"], detail=backup["kind"])
+        await self.async_save_state()
+        return {"restored": True, "backup_id": backup_id, **result}
+
+    async def _async_restore_public_account(self, backup: dict) -> dict:
+        account = public_mod.Account.from_dict(backup["account"])
+        if account.key in self.public.accounts:
+            raise HomeAssistantError(
+                "that username exists again; restore refused")
+        self.public.accounts[account.key] = account
+        chats = 0
+        for group_data in backup.get("groups", []):
+            saved = Group.from_dict(group_data)
+            existing = self.groups.get(saved.tag)
+            if existing is not None and not existing.ended:
+                member = next(
+                    (m for m in existing.members.values()
+                     if public_mod.username_key(m.name) == account.key),
+                    None)
+                if member is None:
+                    member = existing.add_member(
+                        account.username,
+                        user_id=f"public:{account.key}")
+                else:
+                    member.revoked = False
+                await self.async_rotate_group(existing)
+                # Rejoin floor: restored account sees no history
+                # from before the restore, same rule as a new add.
+                member.joined_at = int(time.time())
+                member.joined_epoch = existing.epoch
+            else:
+                saved.ended = False
+                for m in saved.members.values():
+                    if public_mod.username_key(m.name) == account.key:
+                        m.revoked = False
+                        m.joined_at = int(time.time())
+                        m.joined_epoch = saved.epoch
+                self.groups[saved.tag] = saved
+                await self._async_load_history(saved.tag_hex)
+            chats += 1
+        for other_key in backup.get("contacts_of_others", []):
+            other = self.public.accounts.get(other_key)
+            if other is not None and account.key not in other.contacts:
+                other.contacts.append(account.key)
+        return {"username": account.username, "chats_restored": chats}
+
+    DELETED_BACKUP_RETENTION_SECONDS = 30 * 24 * 3600
+
+    async def _async_purge_backup_history(self, backup: dict) -> int:
+        purged = 0
+        for group_data in backup.get("groups", []):
+            tag_hex = str(group_data.get("tag_hex")
+                          or group_data.get("tag") or "")
+            if not tag_hex:
+                continue
+            try:
+                existing = self.groups.get(bytes.fromhex(tag_hex))
+            except ValueError:
+                continue
+            if existing is not None and not existing.ended:
+                continue  # live chat: never purge its history
+            self._history.pop(tag_hex, None)
+            store = self._history_store(tag_hex)
+            try:
+                await store.async_remove()
+            except Exception:
+                await store.async_save({"records": []})
+            purged += 1
+        return purged
+
+    async def _async_expire_deleted_backups(
+            self, now: float | None = None) -> int:
+        """30 days after deletion a backup auto-purges itself,
+        keys and sealed history included. Runs on load and on
+        every state save, so no timer/internet is needed."""
+        cutoff = (time.time() if now is None else now) \
+            - self.DELETED_BACKUP_RETENTION_SECONDS
+        expired = [b for b in self.deleted_backups
+                   if float(b.get("deleted_at", 0)) <= cutoff]
+        for backup in expired:
+            await self._async_purge_backup_history(backup)
+            self.deleted_backups.remove(backup)
+            self.audit("system", "deleted_backup_expired",
+                       target=backup["id"],
+                       body_id=backup.get("body_id", ""),
+                       detail=backup.get("kind", ""))
+        return len(expired)
+
+    async def async_purge_deleted_backup(
+            self, actor: str, is_admin: bool,
+            backup_id: str) -> dict:
+        """Admin deletes a deleted-item backup for good, sealed
+        history of its (non-live) chats included."""
+        if not is_admin:
+            raise Unauthorized
+        backup = next((b for b in self.deleted_backups
+                       if b["id"] == backup_id), None)
+        if backup is None:
+            raise HomeAssistantError("unknown deleted backup")
+        purged_history = await self._async_purge_backup_history(backup)
+        self.deleted_backups.remove(backup)
+        self.audit(actor, "deleted_backup_purged", target=backup_id,
+                   body_id=backup["body_id"], detail=backup["kind"])
+        await self.async_save_state()
+        return {"purged": True, "backup_id": backup_id,
+                "history_purged": purged_history}
+
+    async def async_delete_room(self, actor: str, is_admin: bool,
+                                group: Group, source: str = "") -> dict:
+        """Admin deletes now (backed up first).  A head deleting
+        their chat only requests it; the admin must approve."""
+        self._require_restricted_group(group)
+        self._require(actor, is_admin, "delete_room", group)
+        if group.ended:
+            raise HomeAssistantError("this chat is already deleted")
+        if is_admin:
+            return await self._execute_delete_room(
+                actor, group, source=source)
+        return await self._async_request_delete(
+            actor, "delete_room", group.tag_hex, group.name,
+            group.body_id or group.tag_hex, source=source)
 
     async def async_revoke_member(self, actor: str, is_admin: bool,
                                   group: Group, member_id: int,
@@ -985,19 +1615,102 @@ class LockedGroupsManager:
         self._require_restricted_group(group)
         if group.kind != "private":
             raise HomeAssistantError("not a private chat")
-        if not is_admin and self.member_for_user(group, actor) is None:
+        if group.ended:
+            raise HomeAssistantError("this chat is already deleted")
+        if is_admin:
+            return await self._execute_end_private(actor, group)
+        # A member, or the head of the body it hangs off, may ask;
+        # the admin must approve before it ends.
+        if (self.member_for_user(group, actor) is None
+                and self.role_in_body(
+                    group.body_id or group.tag_hex, actor) != "head"):
             raise Unauthorized
-        for member in group.members.values():
-            member.revoked = True
-        group.ended = True
-        await self.async_save_state()
-        await self.async_rotate_group(group)
-        self.audit(actor, "private_chat_ended", target=group_tag,
-                   body_id=group.body_id or group.tag_hex)
-        await self.async_save_state()
-        return {"ended": True}
+        return await self._async_request_delete(
+            actor, "end_private", group.tag_hex, group.name,
+            group.body_id or group.tag_hex)
 
     # -- views for page / app ---------------------------------------------------
+
+    def _is_repeat(self, key: tuple, window: float = 30.0) -> bool:
+        """Identical repeat inside window (Kris rule: only
+        emergencies may send multiple times)."""
+        now = time.monotonic()
+        for k in [k for k, at in self._repeat_seen.items()
+                  if now - at > 300]:
+            del self._repeat_seen[k]
+        if now - self._repeat_seen.get(key, -9999) < window:
+            self.counters["repeat_drops"] = \
+                self.counters.get("repeat_drops", 0) + 1
+            return True
+        self._repeat_seen[key] = now
+        return False
+
+    async def async_retry_outbox(self) -> int:
+        """Send due outbox entries; reschedule failures with backoff.
+
+        Driven by the periodic timer in async_setup_entry as well
+        as mesh events and the manual retry_outbox action.  State
+        is saved only when something actually changed, so the
+        30-second tick does not rewrite storage forever.
+        """
+        sent = 0
+        changed = False
+        for entry in feat_mod.outbox_due(self.outbox, now=time.time()):
+            current = next(
+                (o for o in self.outbox
+                 if o.get("id") == entry.get("id")), None)
+            if current is None or not current.get("text"):
+                continue
+            try:
+                await self._async_send_mesh_text(
+                    current["text"], int(current["slot"]))
+            except Exception:
+                idx = self.outbox.index(current)
+                self.outbox[idx] = feat_mod.schedule_outbox_retry(
+                    current, now=time.time())
+                changed = True
+                continue
+            self.outbox = [o for o in self.outbox if o is not current]
+            sent += 1
+            changed = True
+        if changed:
+            await self.async_save_state()
+        return sent
+
+    async def async_admin_feature_action(
+            self, actor: str, is_admin: bool, action: str,
+            data: dict) -> dict:
+        if not is_admin:
+            raise Unauthorized
+        if action == "relay_block":
+            entry = {"node_id": data.get("node_id"),
+                     "user_id": data.get("user_id"),
+                     "reason": str(data.get("reason", ""))[:120]}
+            if entry["node_id"] is None and not entry["user_id"]:
+                raise HomeAssistantError("node_id or user_id needed")
+            self.relay_blocklist.append(entry)
+        elif action == "relay_unblock":
+            self.relay_blocklist = [
+                b for b in self.relay_blocklist
+                if str(b.get("node_id")) != str(data.get("node_id"))
+                and b.get("user_id") != data.get("user_id")]
+        elif action == "ha_command_admin":
+            name = public_mod.username_key(data.get("username", ""))
+            if data.get("enabled", True):
+                if name and name not in self.ha_command_admins:
+                    self.ha_command_admins.append(name)
+            elif name in self.ha_command_admins:
+                self.ha_command_admins.remove(name)
+        elif action == "retry_outbox":
+            return {"sent": await self.async_retry_outbox(),
+                    "queued": len(self.outbox)}
+        else:
+            raise HomeAssistantError(f"unknown action {action!r}")
+        self.audit(actor, action)
+        await self.async_save_state()
+        return {"relay_blocklist": self.relay_blocklist,
+                "ha_command_admins": self.ha_command_admins,
+                "outbox_queued": len(self.outbox)}
 
     def me_payload(self, user_id: str | None, is_admin: bool) -> dict:
         groups = []
@@ -1042,8 +1755,23 @@ class LockedGroupsManager:
                 "public_access": self.public_access_payload(is_admin),
                 "pending_bodies": self.pending_bodies()
                 if is_admin else [],
+                "pending_deletes": self.pending_delete_payload(
+                    user_id, is_admin),
+                "deleted_backups": self.deleted_backup_payload()
+                if is_admin else [],
                 "transport_channels": list(self.transport_channels),
                 "plain_channel_relay": self.plain_channel_relay,
+                "web_setup_enabled": self.web_setup_enabled,
+                "web_remote_access": self.web_remote_access,
+                "relay_blocklist": self.relay_blocklist
+                if is_admin else [],
+                "ha_command_admins": self.ha_command_admins
+                if is_admin else [],
+                "outbox_queued": len(self.outbox) if is_admin else 0,
+                "mesh_admin": self.mesh_admin_payload(
+                    user_id, is_admin),
+                "roster": feat_mod.roster_status(self.roster, now=time.time())
+                if is_admin else [],
                 "default_channel_slot": self.transport_channel,
                 "server_public_key": base64.b64encode(
                     self.signing_public_key).decode("ascii"),
@@ -1071,6 +1799,8 @@ class LockedGroupsManager:
                 for key, value in sorted(self.counters.items())
                 if key.startswith("relay_slot_")},
             "plain_channel_relay": self.plain_channel_relay,
+            "web_setup_enabled": self.web_setup_enabled,
+            "web_remote_access": self.web_remote_access,
             "plain_per_channel_slot": {
                 key.removeprefix("plain_slot_"): value
                 for key, value in sorted(self.counters.items())
@@ -1083,6 +1813,8 @@ class LockedGroupsManager:
                           if g.kind == "group" and not g.ended),
             "bodies": len(bodies),
             "pending_bodies": len(self.pending_bodies()),
+            "pending_delete_requests": len(self.pending_deletes),
+            "deleted_backups": len(self.deleted_backups),
             "suspended_bodies": len({
                 (g.body_id or g.tag_hex) for g in self.groups.values()
                 if g.approval_status == "suspended"}),
@@ -1174,7 +1906,18 @@ class LockedGroupsManager:
         await self.async_save_state()
         slot = self.effective_channel_slot(group)
         for envelope in envelopes:
-            await self._async_send_mesh_text(envelope, slot)
+            try:
+                await self._async_send_mesh_text(envelope, slot)
+            except Exception:
+                # Retry outbox: signed relay queued, backoff retry
+                # on later mesh events; never silently lost.
+                self.outbox.append({
+                    "id": uuid.uuid4().hex, "text": envelope,
+                    "slot": slot, "attempts": 0,
+                    "created_at": time.time(),
+                    "next_attempt_at": time.time() + 30})
+                self.counters["outbox_queued"] = \
+                    self.counters.get("outbox_queued", 0) + 1
         self.counters["relay_sent"] += 1
         key = f"relay_slot_{slot}"
         self.counters[key] = self.counters.get(key, 0) + 1
@@ -1235,8 +1978,11 @@ class LockedGroupsManager:
         self, group: Group, *, sender_member_id: int, text: str, direction: str,
         from_node: int | None = None, packet_id: int | None = None,
     ) -> None:
+        ts = int(time.time())
         record = {
-            "ts": int(time.time()),
+            "id": f"{ts}-{uuid.uuid4().hex[:12]}",
+            "ts": ts,
+            "epoch": group.epoch,
             "sender_member_id": sender_member_id,
             "text": text,
             "direction": direction,
@@ -1250,6 +1996,221 @@ class LockedGroupsManager:
         await self._async_append_history(
             group.tag_hex, {"epoch": group.epoch, "sealed": sealed}
         )
+
+    # -- catch-up --------------------------------------------------------
+    # Public Access: proof-gated catch_up control op.  Restricted
+    # (and public) locked chats: the app sends the sealed uplink text
+    # MLGCATCH1:<after_ts>:<after_id> and gets one signed downlink
+    # MLGCATCHR1:<json>.  Both page by (ts, id) cursor, both are
+    # byte/frame capped and rate limited per account/member+group,
+    # and both honour the member join floor (epoch >= joined_epoch
+    # and ts >= joined_at; no pre-join history, ever).
+
+    def _catchup_rate_limited(self, key: tuple) -> bool:
+        now = time.monotonic()
+        if len(self._catchup_rate) > 1024:
+            self._catchup_rate = {
+                k: [t for t in v
+                    if now - t < CATCHUP_RATE_WINDOW_SECONDS]
+                for k, v in self._catchup_rate.items()}
+            self._catchup_rate = {
+                k: v for k, v in self._catchup_rate.items() if v}
+        hits = [t for t in self._catchup_rate.get(key, [])
+                if now - t < CATCHUP_RATE_WINDOW_SECONDS]
+        if len(hits) >= CATCHUP_RATE_LIMIT:
+            self._catchup_rate[key] = hits
+            self.counters["catchup_rate_drops"] = \
+                self.counters.get("catchup_rate_drops", 0) + 1
+            return True
+        hits.append(now)
+        self._catchup_rate[key] = hits
+        return False
+
+    async def _async_group_history_records(
+            self, group: Group, member) -> list[dict[str, Any]]:
+        """Opened history this member may see, oldest first.
+
+        Join floor applied here, the one place catch-up reads
+        history.  Legacy records without an id get a stable one
+        backfilled into the sealed store so cursor paging cannot
+        skip or repeat them across pages.
+        """
+        records: list[dict[str, Any]] = []
+        changed = False
+        stored = self._history.get(group.tag_hex, [])
+        for idx, rec in enumerate(stored):
+            try:
+                epoch = int(rec.get("epoch", group.epoch))
+            except (TypeError, ValueError):
+                continue
+            if epoch < member.joined_epoch:
+                continue
+            key = group.epoch_keys.get(epoch)
+            if key is None:
+                continue
+            try:
+                plain = protocol.open_history_record(
+                    group_key=key, group_tag=group.tag, epoch=epoch,
+                    sealed=rec["sealed"])
+                data = json.loads(plain)
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            try:
+                ts = int(data.get("ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if ts < member.joined_at:
+                continue
+            record_id = str(data.get("id") or "")
+            if not record_id:
+                record_id = f"{ts}-legacy{idx:06d}"
+                data["id"] = record_id
+                data["epoch"] = epoch
+                rec["sealed"] = protocol.seal_history_record(
+                    group_key=key, group_tag=group.tag, epoch=epoch,
+                    plaintext=json.dumps(data).encode("utf-8"))
+                changed = True
+            sender_id = data.get("sender_member_id")
+            sender = group.members.get(sender_id) \
+                if isinstance(sender_id, int) else None
+            records.append({
+                "id": record_id, "ts": ts,
+                "sender_member_id": sender_id
+                if isinstance(sender_id, int) else 0,
+                "sender": sender.name[:64] if sender else "",
+                "text": str(data.get("text") or ""),
+            })
+        if changed:
+            await self._history_store(group.tag_hex).async_save(
+                {"records": stored})
+        records.sort(key=lambda r: (r["ts"], r["id"]))
+        return records
+
+    @staticmethod
+    def _catchup_page(records, after_ts, after_id, *,
+                      max_messages, measure):
+        """One capped page.  ``measure(payload)`` returns the exact
+        encoded byte size of a candidate payload; the page grows
+        only while it fits.  A single message too large for the cap
+        is truncated (flagged) so paging always makes progress
+        instead of deadlocking on it.  Returns (payload, page)."""
+        cursor = (int(after_ts), str(after_id or ""))
+        available = [r for r in records
+                     if (r["ts"], r["id"]) > cursor]
+        limit = max(1, min(int(max_messages),
+                           CATCHUP_MAX_MESSAGES_PER_PAGE))
+        page: list[dict[str, Any]] = []
+
+        def payload_for(candidate):
+            if candidate:
+                next_ts, next_id = candidate[-1]["ts"], candidate[-1]["id"]
+            else:
+                next_ts, next_id = cursor
+            return {"messages": candidate,
+                    "next_after_ts": next_ts,
+                    "next_after_id": next_id,
+                    "has_more": len(candidate) < len(available)}
+
+        for record in available[:limit]:
+            candidate = page + [record]
+            if measure(payload_for(candidate)) is not None:
+                page = candidate
+                continue
+            if page:
+                break
+            # Oversized first message: shrink its text to fit.
+            shrunk = dict(record)
+            text = shrunk["text"]
+            while text:
+                text = text[:max(0, len(text) - max(
+                    1, len(text.encode("utf-8")) // 8))]
+                shrunk = {**record, "text": text, "truncated": True}
+                if measure(payload_for([shrunk])) is not None:
+                    break
+            else:
+                shrunk = {**record, "text": "", "truncated": True}
+            page = [shrunk]
+            break
+        return payload_for(page), page
+
+    def _public_catchup_result(self, group, records, after_ts,
+                               after_id, max_messages) -> dict:
+        """catch_up result whose signed+sealed control reply fits
+        BOTH the sealed-byte cap and the MPA frame cap."""
+        sealed_cap = min(
+            CATCHUP_MAX_SEALED_REPLY_BYTES,
+            CATCHUP_MAX_CONTROL_FRAMES * CONTROL_FRAME_PAYLOAD_BYTES)
+        # seal_control adds nonce+tag; the signed reply wraps the
+        # result with an 80-char base85 signature.
+        signed_overhead = len(json.dumps(
+            {"result": {}, "sig": "x" * 80},
+            separators=(",", ":")).encode()) - len("{}")
+        seal_overhead = 12 + 16
+
+        def measure(payload):
+            result = {"op": "catch_up", "group_tag": group.tag_hex,
+                      **payload}
+            body = json.dumps(result, separators=(",", ":"),
+                              sort_keys=True).encode()
+            sealed = len(body) + signed_overhead + seal_overhead
+            frames = -(-sealed // CONTROL_FRAME_PAYLOAD_BYTES)
+            if sealed > sealed_cap or frames > CATCHUP_MAX_CONTROL_FRAMES:
+                return None
+            return sealed
+
+        payload, _page = self._catchup_page(
+            records, after_ts, after_id,
+            max_messages=max_messages, measure=measure)
+        return {"op": "catch_up", "group_tag": group.tag_hex, **payload}
+
+    def _restricted_catchup_text(self, group, records, after_ts,
+                                 after_id) -> str:
+        """MLGCATCHR1:<json> fitting one 608-byte downlink message
+        (<=16 frames), measured after emoji-shortcode encoding,
+        which is the exact form async_send_group_text sends."""
+        def measure(payload):
+            body = {"group_tag": group.tag_hex, **payload}
+            text = emoji_mod.encode("MLGCATCHR1:" + json.dumps(
+                body, separators=(",", ":"), ensure_ascii=False))
+            size = len(text.encode("utf-8"))
+            return size if size <= CATCHUP_RESTRICTED_MAX_TEXT_BYTES \
+                else None
+
+        payload, _page = self._catchup_page(
+            records, after_ts, after_id,
+            max_messages=CATCHUP_MAX_MESSAGES_PER_PAGE,
+            measure=measure)
+        body = {"group_tag": group.tag_hex, **payload}
+        return emoji_mod.encode("MLGCATCHR1:" + json.dumps(
+            body, separators=(",", ":"), ensure_ascii=False))
+
+    async def _async_handle_catchup_request(
+            self, group: Group, member, text: str) -> bool:
+        """True if ``text`` was a catch-up request (handled or
+        dropped); it is never stored, relayed as chat, or
+        repeat-blocked.  Caller has already authenticated the
+        uplink and recorded its replay counter."""
+        if not text.startswith("MLGCATCH1:"):
+            return False
+        match = _CATCHUP_REQUEST_RE.match(text)
+        if match is None:
+            return True  # malformed request: dropped, not filed
+        after_ts = int(match.group(1))
+        after_id = match.group(2) or ""
+        if self._catchup_rate_limited(
+                ("locked", group.tag_hex, member.member_id)):
+            return True  # rate limited: no reply, app retries later
+        records = await self._async_group_history_records(group, member)
+        reply = self._restricted_catchup_text(
+            group, records, after_ts, after_id)
+        self.counters["catchup_replies"] = \
+            self.counters.get("catchup_replies", 0) + 1
+        await self.async_send_group_text(
+            group, reply, sender_member_id=0, store_history=False)
+        return True
+
 
     async def async_handle_upstream_event(self, event: Event) -> None:
         data = event.data.get("data") or {}
@@ -1273,6 +2234,13 @@ class LockedGroupsManager:
             if len(self._seen_packet_ids) > 4096:
                 self._seen_packet_ids = set(list(self._seen_packet_ids)[-2048:])
 
+        if message.startswith("MLGT1:"):
+            # Typing indicators are removed: unknown MLGT1 packets
+            # are dropped whole -- never relayed, never filed, no
+            # state or counters kept for them.
+            return
+        if self.outbox:
+            await self.async_retry_outbox()
         if message.startswith("MPA1:"):
             if from_node != self.gateway_node_id:
                 await self.async_handle_public_control(
@@ -1317,18 +2285,47 @@ class LockedGroupsManager:
                 and from_node == self.gateway_node_id):
             self.counters["plain_own_drops"] += 1
             return
+        if feat_mod.is_relay_blocked(
+                blocklist=self.relay_blocklist, node_id=from_node):
+            self.counters["relay_blocked_drops"] = \
+                self.counters.get("relay_blocked_drops", 0) + 1
+            return
         now = time.monotonic()
-        # Dedupe: same sender+slot+text inside 60s is treated as a
-        # mesh duplicate or our own relay coming back around and
-        # dropped whole (not filed again) -- so a person repeating
-        # the identical text inside 60s sees it filed/relayed once.
+        _kind0, _text0 = classify_plain(message)
+        _is_emergency = _kind0 == "emergency" or (
+            channel == self.emergency_channel
+            and channel != self.public_channel)
+        # Plain SOS coalescing, per sender: the first SOS inside
+        # the window files, notifies, and relays; repeats from the
+        # same sender inside SOS_COALESCE_SECONDS drop whole (no
+        # second event/notification/relay/filing), whatever their
+        # exact text.  Non-SOS emergency repeats still file below.
+        sos = feat_mod.parse_sos(_text0)
+        if sos is not None:
+            sender_key = from_node if from_node is not None else (
+                data.get("from_id") or f"unknown:{channel}")
+            for key in [k for k, at in self._sos_seen.items()
+                        if now - at > SOS_COALESCE_SECONDS]:
+                del self._sos_seen[key]
+            if now - self._sos_seen.get(sender_key, -999) \
+                    < SOS_COALESCE_SECONDS:
+                self.counters["sos_coalesced_drops"] = \
+                    self.counters.get("sos_coalesced_drops", 0) + 1
+                return
+            self._sos_seen[sender_key] = now
+        # Repeat rule, per sender only: same sender+slot+text
+        # inside 30s drops whole.  Another sender sending the same
+        # text (including our own relay wire coming back from a
+        # different node) is NOT blocked by the first sender.
         seen_key = (from_node, channel, message)
-        wire_key = (channel, message)
-        for store in (self._plain_seen, self._plain_relayed_wire):
-            for key in [k for k, at in store.items() if now - at > 120]:
-                del store[key]
-        if (now - self._plain_seen.get(seen_key, -999) < 60
-                or now - self._plain_relayed_wire.get(wire_key, -999) < 60):
+        for key in [k for k, at in self._plain_seen.items()
+                    if now - at > 120]:
+            del self._plain_seen[key]
+        # Only emergencies may send multiple times: identical
+        # normal/public repeats inside 30s drop; emergency repeats
+        # always file.
+        if not _is_emergency and \
+                now - self._plain_seen.get(seen_key, -999) < 30:
             self.counters["plain_dedupe_drops"] += 1
             return
         self._plain_seen[seen_key] = now
@@ -1372,6 +2369,27 @@ class LockedGroupsManager:
         if kind == "emergency":
             record["verified"] = verified
             record["emergency_claim"] = not verified
+        if sos is not None:
+            record["sos"] = True
+            self.counters["sos_received"] = \
+                self.counters.get("sos_received", 0) + 1
+            try:
+                self.hass.bus.async_fire(
+                    f"{DOMAIN}_sos",
+                    {"from_node": from_node, "channel": channel,
+                     "latitude": sos.latitude,
+                     "longitude": sos.longitude})
+                await self.hass.services.async_call(
+                    "persistent_notification", "create", {
+                        "title": "SOS received over Meshtastic",
+                        "message": "An SOS was received on the mesh. "
+                                   "This is not 911; check the "
+                                   "emergency channel.",
+                        "notification_id":
+                            f"meshtastic_locked_groups_sos_{packet_id}"},
+                    blocking=False)
+            except Exception:
+                pass
         await self._async_append_history(history_key, record)
         self.counters[f"plain_slot_{channel}"] = \
             self.counters.get(f"plain_slot_{channel}", 0) + 1
@@ -1408,7 +2426,6 @@ class LockedGroupsManager:
             wire = plain_channel_wire(kind, text, name, verified)
             while len(wire.encode("utf-8")) > protocol.MAX_TEXT_BYTES:
                 wire = wire[:-1]
-        self._plain_relayed_wire[(channel, wire)] = now
         self.counters["plain_relays"] += 1
         rkey = f"plain_relay_slot_{channel}"
         self.counters[rkey] = self.counters.get(rkey, 0) + 1
@@ -1449,6 +2466,12 @@ class LockedGroupsManager:
                 and arrival_channel
                 != self.effective_channel_slot(group)):
             self.counters["wrong_slot_arrivals"] += 1
+        if feat_mod.is_relay_blocked(
+                blocklist=self.relay_blocklist, node_id=from_node,
+                member_id=envelope.member_id):
+            self.counters["relay_blocked_drops"] = \
+                self.counters.get("relay_blocked_drops", 0) + 1
+            return
         member = group.members.get(envelope.member_id)
         if member is None or member.revoked:
             _LOGGER.warning(
@@ -1515,6 +2538,17 @@ class LockedGroupsManager:
             self.counters["failed_envelopes"] += 1
             return
         text = emoji_mod.encode(text)
+        # Catch-up request: authenticated + replay-checked above.
+        # Intercepted here so it is not stored, not relayed as
+        # chat, and not repeat-blocked; the reply is a signed
+        # MLGCATCHR1 downlink with store_history=False.
+        if await self._async_handle_catchup_request(group, member, text):
+            return
+        if self._is_repeat((group.tag_hex, member.member_id, text)):
+            return  # identical repeat: only emergencies repeat
+        self.roster = feat_mod.update_roster(
+            self.roster, member.name, now=time.time(),
+            name=member.name)
         first_from, first_packet = self._uplink_parts.pop_meta() or (
             from_node, packet_id)
         self.counters["locked_accepted"] += 1
@@ -1533,6 +2567,20 @@ class LockedGroupsManager:
         await self.async_send_group_text(
             group, text, sender_member_id=member.member_id,
             store_history=False, message_id=message_id)
+        # Signed HA receipt so the sender app can mark delivered
+        # and stop retrying. Receipt carries ids only, no content.
+        try:
+            ref = f"{group.tag_hex}:{member.member_id}:{message_id}"
+            ts = int(time.time())
+            sig = protocol.sign(
+                self._ensure_signing_key(),
+                f"mlg1/receipt\0{ref}\0delivered\0{ts}".encode())
+            await self._async_send_mesh_text(
+                f"MLGRC1:{ref}:delivered:{ts}:"
+                + base64.b85encode(sig).decode("ascii"),
+                self.effective_channel_slot(group))
+        except Exception:
+            pass
 
     # -- Public Access ---------------------------------------------------
     # Everybody makes their own account in the app and logs in over
@@ -1654,6 +2702,22 @@ class LockedGroupsManager:
         contacts/blocked lists. Shared by admin delete and the
         person's own proof-gated delete in the app."""
         key = account.key
+        # Backup first (account + its chats as they were) so the
+        # admin can restore an accidental delete or purge it for
+        # good. Self-delete stays immediate: no approval blocks
+        # the account holder deleting their own account.
+        affected = [
+            g for g in self.groups.values()
+            if g.kind.startswith("public_") and any(
+                public_mod.username_key(m.name) == key
+                and not m.revoked for m in g.members.values())]
+        self._backup_deleted(
+            "public_account", account.username, "public_access",
+            affected,
+            extra={"account": account.to_dict(),
+                   "contacts_of_others": [
+                       o.key for o in self.public.accounts.values()
+                       if key in o.contacts]})
         for group in list(self.groups.values()):
             if not group.kind.startswith("public_"):
                 continue
@@ -1679,6 +2743,12 @@ class LockedGroupsManager:
             if key in other.blocked:
                 other.blocked.remove(key)
         del self.public.accounts[key]
+        # A deleted account keeps no admin/head binding; a later
+        # account reusing the username starts with no role.
+        self.mesh_bindings = [
+            b for b in self.mesh_bindings
+            if b.get("username_key") != key]
+        self.mesh_claim_failures.pop(key, None)
 
     async def async_public_admin_action(
             self, actor: str, is_admin: bool, action: str,
@@ -1721,8 +2791,9 @@ class LockedGroupsManager:
     def _control_frames(self, payload: bytes, eph_public: bytes,
                         hello: bool = False) -> list[str]:
         msg_id = os.urandom(4).hex()
-        chunks = [payload[i:i + 72]
-                  for i in range(0, len(payload), 72)] or [b""]
+        chunks = [payload[i:i + CONTROL_FRAME_PAYLOAD_BYTES]
+                  for i in range(0, len(payload),
+                                 CONTROL_FRAME_PAYLOAD_BYTES)] or [b""]
         frames = []
         for i, chunk in enumerate(chunks):
             frame = {"v": 1, "id": msg_id, "i": i, "n": len(chunks),
@@ -1866,8 +2937,11 @@ class LockedGroupsManager:
                      if m.role == "head" and not m.revoked), ""),
                 "sealed_bundle": base64.b85encode(sealed).decode()})
         names = {k: a.username for k, a in self.public.accounts.items()}
+        mesh_role, mesh_role_body = self.mesh_role_for(account)
         return {
             "username": account.username,
+            "mesh_role": mesh_role,
+            "mesh_role_body": mesh_role_body,
             "contacts": [names.get(c, c) for c in account.contacts],
             "blocked": [names.get(c, c) for c in account.blocked],
             "requests_in": [names.get(r["from"], r["from"])
@@ -2005,6 +3079,11 @@ class LockedGroupsManager:
         # Everything below needs the account proof (HMAC of the
         # account secret over op+nonce; nonce is single-use).
         account = self._public_account(request, proof_op=op)
+        if op.startswith("admin_"):
+            # Admin/head setup over mesh: proof above is necessary
+            # but never sufficient -- the binding check inside
+            # decides.  No HA password ever travels this path.
+            return await self._async_mesh_admin_op(op, request, account)
         target_key = public_mod.username_key(request.get("target", ""))
         target = self.public.accounts.get(target_key)
 
@@ -2164,6 +3243,13 @@ class LockedGroupsManager:
                 raise HomeAssistantError("not a member")
             if op == "remove_member" and victim_key == account.key:
                 raise HomeAssistantError("use leave for yourself")
+            if not [m for m in group.members.values()
+                    if not m.revoked and m is not victim]:
+                # Last member out ends/deletes the chat: back it
+                # up first for admin restore/purge.
+                self._backup_deleted(
+                    "public_chat", group.name, "public_access",
+                    [group])
             victim.revoked = True
             remaining = [m for m in group.members.values()
                          if not m.revoked]
@@ -2176,7 +3262,135 @@ class LockedGroupsManager:
                        target=group.tag_hex)
             await self.async_save_state()
             return {"op": op, **self._public_sync(account)}
+        if op == "catch_up":
+            # Missed-message catch-up: proof-gated above, member
+            # only, join-floored, cursor-paged, byte/frame capped
+            # (sealed reply + MPA frames), rate limited per
+            # account+group.  Request: {group_tag, after_ts,
+            # after_id, limit?}.  Reply messages carry
+            # {id, ts, sender_member_id, sender, text} plus
+            # next_after_ts/next_after_id/has_more for the next page.
+            try:
+                group = self.groups.get(bytes.fromhex(
+                    str(request.get("group_tag", ""))))
+            except ValueError:
+                group = None
+            member = None
+            if group is not None and not group.ended \
+                    and group.kind.startswith("public_"):
+                member = next(
+                    (m for m in group.members.values()
+                     if public_mod.username_key(m.name) == account.key
+                     and not m.revoked), None)
+            if group is None or member is None:
+                raise Unauthorized
+            after_ts_raw = request.get("after_ts") or 0
+            if isinstance(after_ts_raw, bool) or not isinstance(
+                    after_ts_raw, (int, float)) \
+                    or not math.isfinite(after_ts_raw) \
+                    or after_ts_raw < 0:
+                raise HomeAssistantError("bad after_ts")
+            after_id = str(request.get("after_id") or "")
+            if not _CATCHUP_ID_RE.match(after_id):
+                raise HomeAssistantError("bad after_id")
+            try:
+                limit = int(request.get("limit",
+                                        CATCHUP_MAX_MESSAGES_PER_PAGE))
+            except (TypeError, ValueError):
+                raise HomeAssistantError("bad limit")
+            if self._catchup_rate_limited(
+                    ("public", account.key, group.tag_hex)):
+                raise HomeAssistantError(
+                    "catch-up rate limited; wait and try again")
+            records = await self._async_group_history_records(
+                group, member)
+            self.counters["catchup_replies"] = \
+                self.counters.get("catchup_replies", 0) + 1
+            return self._public_catchup_result(
+                group, records, int(after_ts_raw), after_id, limit)
+        if op in ("loc_poll", "loc_share", "safety_checkin",
+                  "ha_command"):
+            self.roster = feat_mod.update_roster(
+                self.roster, account.username, now=now,
+                name=account.username)
+            if op == "loc_poll":
+                await self.async_save_state()
+                return {"op": op,
+                        "roster": self._loc_poll_roster(account, now)}
+            if op == "loc_share":
+                # Opt-in only: location stored only when the
+                # person explicitly shares it in this op.
+                if not request.get("share"):
+                    raise HomeAssistantError(
+                        "location sharing is opt-in")
+                coords = feat_mod.valid_lat_lon(
+                    request.get("latitude"), request.get("longitude"))
+                if coords is None:
+                    raise HomeAssistantError("bad location")
+                self.roster = feat_mod.update_roster(
+                    self.roster, account.username, now=now,
+                    name=account.username,
+                    location={"latitude": coords[0],
+                              "longitude": coords[1]})
+                await self.async_save_state()
+                return {"op": op, "shared": True,
+                        "expires_at": now + feat_mod.LOCATION_EXPIRY_SECONDS,
+                        "location_expires_seconds":
+                            feat_mod.LOCATION_EXPIRY_SECONDS}
+            if op == "safety_checkin":
+                interval = int(request.get("interval_seconds", 0))
+                self.safety_checkins[account.key] = {
+                    "last_checkin_at": now,
+                    "interval_seconds": max(0, min(interval, 7 * 86400)),
+                    "enabled": interval > 0, "notified": False}
+                await self.async_save_state()
+                return {"op": op, "checked_in": True,
+                        "interval_seconds": interval}
+            # ha_command: signed control + admin-listed account +
+            # allowlist validation; never shell/lock/alarm.
+            if account.key not in self.ha_command_admins:
+                raise Unauthorized
+            verdict = feat_mod.validate_ha_command(
+                str(request.get("command", "")), is_admin=True)
+            if not verdict.ok:
+                raise HomeAssistantError(
+                    "command refused: " + "; ".join(verdict.errors))
+            await self.hass.services.async_call(
+                verdict.domain, verdict.service,
+                {**verdict.data, "entity_id": verdict.entity_id},
+                blocking=True)
+            self.audit(account.key, "ha_command",
+                       target=verdict.entity_id,
+                       detail=f"{verdict.domain}.{verdict.service}")
+            await self.async_save_state()
+            return {"op": op, "done": True,
+                    "entity_id": verdict.entity_id}
         raise HomeAssistantError(f"unknown op {op!r}")
+
+    def _loc_poll_roster(self, account, now: float) -> list[dict]:
+        """Roster scoped to the requester: self + contacts + members
+        of shared Public Access chats only, never everybody.
+        Blocked either way is excluded.  Expired locations are
+        dropped by roster_status."""
+        allowed = {account.key}
+        allowed.update(account.contacts)
+        for group in self._public_chats_for(account):
+            for m in group.members.values():
+                if m.revoked or (m.user_id or "").startswith("admin:"):
+                    continue
+                allowed.add(public_mod.username_key(m.name))
+        allowed.difference_update(account.blocked)
+        allowed = {
+            key for key in allowed
+            if key == account.key
+            or account.key not in (
+                self.public.accounts.get(key).blocked
+                if self.public.accounts.get(key) else [])}
+        scoped = {
+            name: entry for name, entry in self.roster.items()
+            if public_mod.username_key(name) in allowed}
+        return feat_mod.roster_status(scoped, now=now)
+
 
     def _public_group(self, request: dict, account,
                       creator_only: bool = False) -> Group:
@@ -2388,6 +3602,32 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
         return await manager.async_admin_break_glass_leave(
             call.context.user_id or "system", True, group)
 
+    async def set_web_setup_service(call: ServiceCall) -> dict[str, Any]:
+        # Admin or system/automation only (same gate as every
+        # service here), so automations can toggle the web page.
+        await _async_require_admin(hass, call)
+        return await manager.async_set_web_setup(
+            call.context.user_id or "system", True,
+            enabled=call.data.get("enabled"),
+            remote=call.data.get("remote"), source="service")
+
+    async def clear_settings_backup_service(call: ServiceCall) -> None:
+        # Admin only, like every service here. Deletes the local
+        # .storage settings backup only -- groups, keys and history
+        # in the state store are untouched. While an entry is set
+        # up its settings are saved again, so clear after deleting
+        # the entry (this service stays registered until HA
+        # restarts; after a restart with no entry, the config flow
+        # offers the same clear).
+        await _async_require_admin(hass, call)
+        await async_clear_snapshots(hass)
+
+    async def feature_service(call: ServiceCall) -> dict[str, Any]:
+        await _async_require_admin(hass, call)
+        return await manager.async_admin_feature_action(
+            call.context.user_id or "", True,
+            call.service, dict(call.data))
+
     async def list_groups_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
         groups = []
@@ -2457,6 +3697,24 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
         ("suspend_body", suspend_body_service,
          vol.Schema({vol.Required("body_id"): cv.string}),
          SupportsResponse.ONLY),
+        ("relay_block", feature_service,
+         vol.Schema({vol.Optional("node_id"): vol.Coerce(int),
+                     vol.Optional("user_id"): cv.string}),
+         SupportsResponse.ONLY),
+        ("relay_unblock", feature_service,
+         vol.Schema({vol.Optional("node_id"): vol.Coerce(int),
+                     vol.Optional("user_id"): cv.string}),
+         SupportsResponse.ONLY),
+        ("retry_outbox", feature_service, vol.Schema({}),
+         SupportsResponse.ONLY),
+        ("set_web_setup", set_web_setup_service,
+         vol.Schema({vol.Optional("enabled"): cv.boolean,
+                     vol.Optional("remote"): cv.boolean}),
+         SupportsResponse.OPTIONAL
+         if hasattr(SupportsResponse, "OPTIONAL")
+         else SupportsResponse.ONLY),
+        ("clear_settings_backup", clear_settings_backup_service,
+         vol.Schema({}), SupportsResponse.NONE),
     ]
     for name, handler, schema, supports in services:
         hass.services.async_register(
@@ -2475,6 +3733,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(
         hass.bus.async_listen(UPSTREAM_TEXT_EVENT, _on_event)
     )
+    # Periodic timers, cancelled on unload via async_on_unload:
+    # safety check-ins notify even if nothing saves state or
+    # arrives on the mesh, and the outbox retries even if no mesh
+    # event or manual retry_outbox action ever comes.
+    tracker = async_track_time_interval
+    if tracker is None:
+        from homeassistant.helpers.event import (
+            async_track_time_interval as tracker)
+
+    async def _safety_tick(_now=None) -> None:
+        if await manager.async_check_safety_timers():
+            await manager.async_save_state()
+
+    async def _outbox_tick(_now=None) -> None:
+        await manager.async_retry_outbox()
+
+    entry.async_on_unload(tracker(
+        hass, _safety_tick,
+        timedelta(seconds=SAFETY_TIMER_INTERVAL_SECONDS)))
+    entry.async_on_unload(tracker(
+        hass, _outbox_tick,
+        timedelta(seconds=OUTBOX_RETRY_INTERVAL_SECONDS)))
     _register_services(hass, manager)
 
     # No websocket API: the app never connects to HA.  Local setup
@@ -2482,21 +3762,52 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from .http_views import async_register_http_views
 
     async_register_http_views(hass, manager)
+    # Switch entities for the web setup settings (automation
+    # usable).  Guarded so offline stubs without config_entries
+    # forwarding still set up; real HA always has it.
+    forward = getattr(hass.config_entries,
+                      "async_forward_entry_setups", None) \
+        if getattr(hass, "config_entries", None) else None
+    if forward is not None:
+        from homeassistant.const import Platform
+        await forward(entry, [Platform.SWITCH])
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+    # Delete + re-add restore: fill in saved entity customizations,
+    # then snapshot current settings so removal keeps them. Both
+    # are failure-proof; a backup problem never breaks setup.
+    await async_restore_entity_customizations(hass, entry)
+    await async_snapshot_entry(hass, entry)
     return True
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    # Options/data just changed; snapshot before the reload unloads.
+    await async_snapshot_entry(hass, entry)
     await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    # Capture latest settings/customizations; deletion unloads
+    # first, so this is what a later re-add restores from.
+    await async_snapshot_entry(hass, entry)
+    unload_platforms = getattr(hass.config_entries,
+                               "async_unload_platforms", None) \
+        if getattr(hass, "config_entries", None) else None
+    if unload_platforms is not None:
+        from homeassistant.const import Platform
+        await unload_platforms(entry, [Platform.SWITCH])
     hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     for service in (
         "create_group", "add_member", "revoke_member", "rotate_group_key",
         "send_group_message", "send_plain_message", "list_groups",
         "set_body_channel", "set_group_channel",
         "approve_body", "reject_body", "suspend_body",
+        "admin_break_glass_join", "admin_break_glass_leave",
+        "relay_block", "relay_unblock", "retry_outbox",
+        "set_web_setup",
+        # clear_settings_backup stays registered after removal so
+        # the backup can still be deleted afterwards (until HA
+        # restarts; then the config flow offers the same clear).
     ):
         hass.services.async_remove(DOMAIN, service)
     return True

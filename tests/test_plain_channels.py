@@ -174,17 +174,22 @@ def test_plain_loop_dedupe_rate_and_unverified_emergency():
         assert not wire.startswith("EMERGENCY:")
         rec = m._history["channel_7"][-1]
         assert rec["verified"] is False and rec["emergency_claim"] is True
-        # Exact duplicate (mesh dup / relay coming back): deduped.
+        # Kris rule: only emergencies may send multiple times.
+        # Emergency repeat files again (relay rate-limited);
+        # normal identical repeat is deduped.
         n = len(m.hass.services.calls)
+        before = len(m._history["channel_7"])
         await m.async_handle_upstream_event(
             _event("EMERGENCY: flood", 7, 12, gateway=999))
+        assert len(m._history["channel_7"]) == before + 1
         await m.async_handle_upstream_event(_event(wire, 7, 13, gateway=999))
+        await m.async_handle_upstream_event(_event(wire, 7, 15, gateway=999))
         assert len(m.hass.services.calls) == n
-        assert m.counters["plain_dedupe_drops"] >= 2
+        assert m.counters["plain_dedupe_drops"] >= 1
         # Rate limit: rapid second distinct message filed, not relayed.
         await m.async_handle_upstream_event(_event("second", 7, 14, gateway=999))
         assert len(m.hass.services.calls) == n
-        assert m.counters["plain_rate_drops"] == 1
+        assert m.counters["plain_rate_drops"] >= 1
         assert m._history["channel_7"][-1]["text"] == "second"
     _run(go())
 

@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -20,6 +21,11 @@ public final class LockedBook {
         public String text = "";
         public boolean outgoing;
         public String status = "";
+        // Uplink message id for own messages (0 = unknown, e.g.
+        // messages filed before ids were kept). Receipts and
+        // own-relay matching key on this, never on text alone
+        // when an id is known.
+        public long messageId;
     }
 
     public static final class Group {
@@ -43,6 +49,8 @@ public final class LockedBook {
         public String notice = "";
         // group (locked section) | public_private | public_group
         public String kind = "group";
+        // Public Access group creator username ("" otherwise).
+        public String creator = "";
     }
 
     public static final class Pending {
@@ -164,7 +172,26 @@ public final class LockedBook {
     public int publicReplyCount = 0;
     public final java.util.Map<Integer, byte[]> publicReplyParts =
             new java.util.HashMap<>();
-
+    // Admin/head setup over mesh.  Role is bound server-side to
+    // this account by a one-time claim code; the app only mirrors
+    // what the signed reply/sync says, and the server re-checks
+    // every op.  Empty role = no admin entry in the UI.
+    public String meshRole = "";
+    public String meshRoleBody = "";
+    // Last admin reply (lists/counts), with any shown-once bundle
+    // or claim code already stripped out by PublicAccess.
+    public String meshAdminReply = "";
+    public String meshAdminStatus = "";
+    // Shown-once bundle/claim code: memory only, never serialized,
+    // never logged.  Cleared when the user taps Clear or logs out.
+    public String meshAdminOnceLabel = "";
+    public String meshAdminOnceText = "";
+    // Local-only mute keys (usernames, "member:<id>", conversation
+    // ids). Hides on this phone only; never sent anywhere.
+    public final java.util.Set<String> mutedKeys =
+            new LinkedHashSet<>();
+    // Check-in safety timer state, persisted with the book.
+    public Logic.SafetyTimer safetyTimer = new Logic.SafetyTimer();
     public Group importBundle(Mlg1.Bundle b) {
         Group g = this.groups.get(b.groupTagHex);
         if (g == null) {
@@ -212,19 +239,40 @@ public final class LockedBook {
                     + "message: " + plain.length + " bytes, max "
                     + Mlg1.MAX_MESSAGE_BYTES + " bytes. Shorten it.");
         }
-        long firstCounter = g.nextCounter;
-        long messageId = firstCounter;
-        java.util.List<String> envelopes = Mlg1.sealUplinkParts(
-                g.groupKey, g.memberSecret, Mlg1.hexDecode(g.tagHex),
-                g.memberId, g.epoch, firstCounter, messageId, text);
-        g.nextCounter = firstCounter + envelopes.size();
+        // Only emergencies may send multiple times: identical
+        // locked repeat inside 60s is blocked here too.
+        for (Message old : g.messages) {
+            if (old.outgoing && text.equals(old.text)
+                    && nowSeconds - old.ts < 30
+                    && nowSeconds >= old.ts) {
+                throw new IllegalArgumentException(
+                        "Already sent that exact message. "
+                        + "Only emergencies can repeat.");
+            }
+        }
         Message m = new Message();
         m.ts = nowSeconds;
         m.senderMemberId = g.memberId;
         m.text = text;
         m.outgoing = true;
         m.status = "waiting";
+        java.util.List<Pending> out = sealPending(g, text, nowSeconds);
+        m.messageId = out.get(0).messageId;
         g.messages.add(m);
+        return out;
+    }
+
+    // Seals one uplink text into waiting Pending parts. The
+    // counter is taken and advanced here; the caller must
+    // persist the book before the envelopes go on the radio.
+    private java.util.List<Pending> sealPending(Group g, String text,
+                                                long nowSeconds) {
+        long firstCounter = g.nextCounter;
+        long messageId = firstCounter;
+        java.util.List<String> envelopes = Mlg1.sealUplinkParts(
+                g.groupKey, g.memberSecret, Mlg1.hexDecode(g.tagHex),
+                g.memberId, g.epoch, firstCounter, messageId, text);
+        g.nextCounter = firstCounter + envelopes.size();
         java.util.List<Pending> out = new ArrayList<>();
         for (String envelope : envelopes) {
             Pending p = new Pending();
@@ -238,6 +286,88 @@ public final class LockedBook {
             out.add(p);
         }
         return out;
+    }
+
+    // ---- catch-up (restricted locked groups) ----
+    // Request rides the locked uplink as plain text inside the
+    // seal: MLGCATCH1:<after_ts>:<after_id> (first request,
+    // no local message yet: MLGCATCH1:0:). The server answers
+    // on a signed downlink (sender 0) with MLGCATCHR1:<json>,
+    // json at most 597 bytes so the whole text fits the
+    // 608-byte locked cap: {group_tag, messages[{id, ts,
+    // sender_member_id, sender, text, truncated?}],
+    // next_after_ts, next_after_id, has_more}. Neither is
+    // ever filed as a chat message.
+    public static final String CATCH_UP_REQUEST_PREFIX = "MLGCATCH1:";
+    public static final String CATCH_UP_REPLY_PREFIX = "MLGCATCHR1:";
+
+    // Cursor from the last local message: {after_ts, after_id}.
+    public static long[] catchUpCursor(Group g) {
+        long afterTs = 0;
+        long afterId = 0;
+        if (g != null) {
+            for (Message m : g.messages) {
+                if (m.ts > afterTs
+                        || (m.ts == afterTs
+                                && m.messageId > afterId)) {
+                    afterTs = m.ts;
+                    afterId = m.messageId;
+                }
+            }
+        }
+        return new long[]{afterTs, afterId};
+    }
+
+    // Seals a catch-up request as Pending only: no local chat
+    // message is filed and the repeat-send block does not apply,
+    // so tapping catch-up twice is harmless. Caller persists
+    // (counter) then flushes pending like any locked uplink.
+    public java.util.List<Pending> sealCatchUpRequest(
+            Group g, long nowSeconds) {
+        long[] cursor = catchUpCursor(g);
+        // Exact wire form; an unknown after_id stays empty, so
+        // the first request is MLGCATCH1:0: .
+        String text = CATCH_UP_REQUEST_PREFIX + cursor[0] + ":"
+                + (cursor[1] > 0 ? String.valueOf(cursor[1]) : "");
+        return sealPending(g, text, nowSeconds);
+    }
+
+    // A verified server receipt (signature already checked by
+    // the caller) marks ONLY the one outgoing message its ref
+    // names exactly -- ref is tagHex:memberId:messageId -- and
+    // drops that message's waiting parts. Every other message
+    // and pending part is untouched. True when it matched.
+    public boolean applyVerifiedReceipt(Logic.Receipt receipt) {
+        if (receipt == null || receipt.ref == null) {
+            return false;
+        }
+        String[] parts = receipt.ref.split(":", -1);
+        if (parts.length != 3) {
+            return false;
+        }
+        Group g = this.groups.get(parts[0]);
+        long memberId;
+        long messageId;
+        try {
+            memberId = Long.parseLong(parts[1]);
+            messageId = Long.parseLong(parts[2]);
+        } catch (NumberFormatException bad) {
+            return false;
+        }
+        if (g == null || messageId <= 0
+                || memberId != g.memberId) {
+            return false;
+        }
+        for (Message m : g.messages) {
+            if (m.outgoing && m.senderMemberId == memberId
+                    && m.messageId == messageId) {
+                m.status = receipt.status + " \u2713";
+                this.pending.removeIf(p -> p.tagHex.equals(g.tagHex)
+                        && p.messageId == messageId);
+                return true;
+            }
+        }
+        return false;
     }
 
     public void markPendingSent(Pending p) {
@@ -254,8 +384,10 @@ public final class LockedBook {
         if (g != null && !moreParts) {
             for (int i = g.messages.size() - 1; i >= 0; i--) {
                 Message m = g.messages.get(i);
-                if (m.outgoing && "waiting".equals(m.status)
-                        && m.text.equals(p.text)) {
+                boolean same = p.messageId > 0 && m.messageId > 0
+                        ? m.messageId == p.messageId
+                        : m.text.equals(p.text);
+                if (m.outgoing && "waiting".equals(m.status) && same) {
                     m.status = "sent to radio";
                     break;
                 }
@@ -341,13 +473,43 @@ public final class LockedBook {
             return Incoming.IGNORED; // waiting for more parts
         }
         String wholeText = new String(whole, StandardCharsets.UTF_8);
+        // Catch-up reply: only the server (sender 0) may send
+        // one, on this signed downlink. It merges into history
+        // and is never filed as chat text. A member-sent copy
+        // is dropped, not shown.
+        if (wholeText.startsWith(CATCH_UP_REPLY_PREFIX)
+                || wholeText.startsWith(CATCH_UP_REQUEST_PREFIX)) {
+            if (d.senderMemberId != 0
+                    || !wholeText.startsWith(
+                            CATCH_UP_REPLY_PREFIX)) {
+                return Incoming.IGNORED;
+            }
+            return applyCatchUpReply(g, wholeText.substring(
+                    CATCH_UP_REPLY_PREFIX.length()));
+        }
         if (d.senderMemberId == g.memberId) {
+            // Own relay: match by messageId when known. A text
+            // match only counts for legacy messages whose id was
+            // never kept -- identical repeats stay distinct.
+            Message legacy = null;
             for (int i = g.messages.size() - 1; i >= 0; i--) {
                 Message m = g.messages.get(i);
-                if (m.outgoing && m.text.equals(wholeText)) {
+                if (!m.outgoing) {
+                    continue;
+                }
+                if (d.messageId > 0 && m.messageId == d.messageId) {
                     m.status = "relayed by server";
                     return Incoming.OWN_RELAY;
                 }
+                if (legacy == null && m.messageId == 0
+                        && m.text.equals(wholeText)) {
+                    legacy = m;
+                }
+            }
+            if (legacy != null) {
+                legacy.messageId = d.messageId;
+                legacy.status = "relayed by server";
+                return Incoming.OWN_RELAY;
             }
         }
         Message m = new Message();
@@ -356,8 +518,211 @@ public final class LockedBook {
         m.text = wholeText;
         m.outgoing = d.senderMemberId == g.memberId;
         m.status = m.outgoing ? "relayed by server" : "received";
+        m.messageId = d.messageId;
         g.messages.add(m);
         return Incoming.FILED;
+    }
+
+    // ---- local mute + catch-up merge ----
+
+    // Flips one mute key; returns true when it is now muted.
+    // A bad key changes nothing and returns false.
+    public boolean toggleMute(String key) {
+        String normalized = Logic.normalizeMuteKey(key);
+        if (normalized.isEmpty()) {
+            return false;
+        }
+        if (!this.mutedKeys.remove(normalized)) {
+            this.mutedKeys.add(normalized);
+            return true;
+        }
+        return false;
+    }
+
+    public boolean isMuted(String... keys) {
+        return Logic.isMuted(this.mutedKeys, keys);
+    }
+
+    // Group messages with muted senders hidden (by member id or
+    // by name). Own messages always show.
+    public List<Message> visibleMessages(Group g) {
+        if (g == null) {
+            return new ArrayList<>();
+        }
+        return Logic.filterUnmuted(g.messages, this.mutedKeys,
+                m -> m.outgoing ? null
+                        : (isMuted("member:" + m.senderMemberId)
+                                ? "member:" + m.senderMemberId
+                                : g.memberNames.get(
+                                        m.senderMemberId)));
+    }
+
+    static String catchUpKey(Message m) {
+        return m.senderMemberId + "|" + m.ts + "|"
+                + (m.text == null ? "" : m.text);
+    }
+
+    // Merges catch-up/history messages into a group: duplicates
+    // (same sender + messageId when known, else same sender +
+    // timestamp + text) are dropped, the rest file in timestamp
+    // order. A duplicate of an own waiting message still
+    // upgrades its status when the catch-up copy proves the
+    // server relayed it. Returns how many messages were added.
+    public int mergeCatchUp(Group g, List<Message> incoming) {
+        if (g == null || incoming == null || incoming.isEmpty()) {
+            return 0;
+        }
+        int added = 0;
+        for (Message m : incoming) {
+            if (m == null) {
+                continue;
+            }
+            Message existing = null;
+            for (Message old : g.messages) {
+                boolean sameId = m.messageId > 0
+                        && old.messageId == m.messageId
+                        && old.senderMemberId == m.senderMemberId;
+                if (sameId || catchUpKey(old).equals(catchUpKey(m))) {
+                    existing = old;
+                    break;
+                }
+            }
+            if (existing != null) {
+                if (existing.messageId == 0 && m.messageId > 0) {
+                    existing.messageId = m.messageId;
+                }
+                if (existing.outgoing
+                        && ("relayed by server".equals(m.status)
+                                || "delivered".equals(m.status)
+                                || m.status.startsWith("delivered"))) {
+                    existing.status = m.status;
+                }
+                continue;
+            }
+            g.messages.add(m);
+            added++;
+        }
+        // Stable sort: catch-up lands in time order, equal
+        // timestamps keep the order they arrived in.
+        g.messages.sort((a, b) -> Long.compare(a.ts, b.ts));
+        return added;
+    }
+
+    // MLGCATCHR1 payload, exact integration wire form:
+    // {group_tag, messages[{id, ts, sender_member_id, sender,
+    // text, truncated?}], next_after_ts, next_after_id,
+    // has_more}. A reply naming another group, or json past
+    // 597 bytes (608 with the prefix), is dropped whole.
+    // Merged, never filed as chat text.
+    Incoming applyCatchUpReply(Group g, String json) {
+        if (json == null || json.getBytes(StandardCharsets.UTF_8)
+                        .length > 597) {
+            return Incoming.IGNORED;
+        }
+        String groupTag = JsonMini.jsonString(json, "group_tag");
+        if (!groupTag.isEmpty() && !groupTag.equals(g.tagHex)) {
+            return Incoming.IGNORED;
+        }
+        List<Message> incoming = new ArrayList<>();
+        int truncatedCount = 0;
+        for (String obj : messageObjects(json)) {
+            Message m = new Message();
+            m.ts = JsonMini.jsonLong(obj, "ts",
+                    JsonMini.jsonLong(obj, "timestamp", 0));
+            long sender = JsonMini.jsonLong(obj, "sender_member_id",
+                    JsonMini.jsonLong(obj, "member_id",
+                            JsonMini.jsonLong(obj, "sender", 0)));
+            m.senderMemberId = (int) sender;
+            m.text = JsonMini.jsonString(obj, "text");
+            m.messageId = JsonMini.jsonLong(obj, "message_id",
+                    JsonMini.jsonLong(obj, "id", 0));
+            m.outgoing = m.senderMemberId == g.memberId
+                    || obj.contains("\"outgoing\":true")
+                    || JsonMini.jsonLong(obj, "out", 0) == 1;
+            String status = JsonMini.jsonString(obj, "status");
+            m.status = !status.isEmpty() ? status
+                    : m.outgoing ? "relayed by server" : "received";
+            boolean truncated = obj.contains("\"truncated\":true")
+                    || JsonMini.jsonLong(obj, "truncated", 0) == 1;
+            if (truncated) {
+                truncatedCount++;
+                m.status = m.status + " (truncated)";
+            }
+            String senderName = JsonMini.jsonString(obj, "sender");
+            if (m.senderMemberId > 0 && !senderName.isEmpty()) {
+                g.memberNames.putIfAbsent(
+                        m.senderMemberId, senderName);
+            }
+            if (!m.text.isEmpty()) {
+                incoming.add(m);
+            }
+        }
+        int added = mergeCatchUp(g, incoming);
+        boolean hasMore = json.contains("\"has_more\":true")
+                || JsonMini.jsonLong(json, "has_more", 0) == 1;
+        long nextTs = JsonMini.jsonLong(json, "next_after_ts",
+                JsonMini.jsonLong(json, "next_cursor_ts", 0));
+        long nextId = JsonMini.jsonLong(json, "next_after_id",
+                JsonMini.jsonLong(json, "next_cursor_id", 0));
+        g.notice = "Catch-up: " + added + " missed message(s) added."
+                + (truncatedCount > 0
+                        ? " " + truncatedCount
+                                + " arrived truncated."
+                        : "")
+                + (hasMore
+                        ? " More waiting \u2014 tap Catch up again."
+                                + (nextTs > 0
+                                        ? " (next cursor " + nextTs
+                                                + ":" + nextId + ")"
+                                        : "")
+                        : "");
+        return added > 0 ? Incoming.FILED : Incoming.NOTICE;
+    }
+
+    // Top-level {...} objects of the "messages" array (or of a
+    // bare top-level array), respecting JSON strings.
+    static List<String> messageObjects(String json) {
+        List<String> out = new ArrayList<>();
+        if (json == null) {
+            return out;
+        }
+        int arrayAt = json.indexOf("\"messages\"");
+        int i = arrayAt >= 0 ? json.indexOf('[', arrayAt)
+                : json.indexOf('[');
+        if (i < 0) {
+            return out;
+        }
+        int depth = 0;
+        int start = -1;
+        boolean inString = false;
+        for (int j = i; j < json.length(); j++) {
+            char c = json.charAt(j);
+            if (inString) {
+                if (c == '\\') {
+                    j++;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+            } else if (c == '{') {
+                if (depth == 0) {
+                    start = j;
+                }
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0 && start >= 0) {
+                    out.add(json.substring(start, j + 1));
+                    start = -1;
+                }
+            } else if (c == ']' && depth == 0) {
+                break;
+            }
+        }
+        return out;
     }
 
     public String senderLabel(Group g, Message m) {
@@ -385,7 +750,13 @@ public final class LockedBook {
                                 this.serverPublicKey))
                 .append("\",\"forged_dropped\":")
                 .append(this.forgedRelayDropped)
-                .append(",\"groups\":[");
+                .append(",\"muted\":\"")
+                .append(JsonMini.jsonEscape(
+                        Logic.serializeMuteSet(this.mutedKeys)))
+                .append("\",\"safety_timer\":\"")
+                .append(JsonMini.jsonEscape(this.safetyTimer == null
+                        ? "" : this.safetyTimer.serialize()))
+                .append("\",\"groups\":[");
         boolean firstGroup = true;
         for (Group g : this.groups.values()) {
             if (!firstGroup) {
@@ -395,6 +766,8 @@ public final class LockedBook {
             out.append("{\"tag\":\"").append(g.tagHex)
                     .append("\",\"kind\":\"")
                     .append(JsonMini.jsonEscape(g.kind))
+                    .append("\",\"creator\":\"")
+                    .append(JsonMini.jsonEscape(g.creator))
                     .append("\",\"name\":\"")
                     .append(JsonMini.jsonEscape(g.name))
                     .append("\",\"epoch\":").append(g.epoch)
@@ -437,6 +810,7 @@ public final class LockedBook {
                 }
                 firstMsg = false;
                 out.append("{\"ts\":").append(m.ts)
+                        .append(",\"message_id\":").append(m.messageId)
                         .append(",\"sender\":").append(m.senderMemberId)
                         .append(",\"out\":").append(m.outgoing ? 1 : 0)
                         .append(",\"status\":\"")
@@ -491,6 +865,12 @@ public final class LockedBook {
                 .append("\",\"public_invites\":\"")
                 .append(JsonMini.jsonEscape(
                         String.join("\n", this.publicInvites)))
+                .append("\",\"mesh_role\":\"")
+                .append(JsonMini.jsonEscape(this.meshRole))
+                .append("\",\"mesh_role_body\":\"")
+                .append(JsonMini.jsonEscape(this.meshRoleBody))
+                .append("\",\"mesh_admin_reply\":\"")
+                .append(JsonMini.jsonEscape(this.meshAdminReply))
                 .append("\"}");
         return out.toString();
     }
@@ -529,6 +909,10 @@ public final class LockedBook {
             }
             book.forgedRelayDropped = JsonMini.jsonLong(
                     json, "forged_dropped", 0);
+            book.mutedKeys.addAll(Logic.parseMuteSet(
+                    JsonMini.jsonString(json, "muted")));
+            book.safetyTimer = Logic.parseSafetyTimer(
+                    JsonMini.jsonString(json, "safety_timer"));
             book.publicUsername = JsonMini.jsonString(
                     json, "public_username");
             String accountSecret = JsonMini.jsonString(
@@ -559,6 +943,11 @@ public final class LockedBook {
                     json, "public_requests_out"));
             book.publicInvites = splitLines(JsonMini.jsonString(
                     json, "public_invites"));
+            book.meshRole = JsonMini.jsonString(json, "mesh_role");
+            book.meshRoleBody = JsonMini.jsonString(
+                    json, "mesh_role_body");
+            book.meshAdminReply = JsonMini.jsonString(
+                    json, "mesh_admin_reply");
             for (String obj : splitObjects(json, "\"tag\"")) {
                 // Pending entries also carry "tag"; they are parsed
                 // below from the pending section only.
@@ -569,6 +958,7 @@ public final class LockedBook {
                 g.tagHex = JsonMini.jsonString(obj, "tag");
                 String kind = JsonMini.jsonString(obj, "kind");
                 g.kind = kind.isEmpty() ? "group" : kind;
+                g.creator = JsonMini.jsonString(obj, "creator");
                 g.name = JsonMini.jsonString(obj, "name");
                 g.epoch = (int) JsonMini.jsonLong(obj, "epoch", 0);
                 long slot = JsonMini.jsonLong(obj, "channel_slot", -1);
@@ -625,6 +1015,8 @@ public final class LockedBook {
                     m.ts = JsonMini.jsonLong(msgObj, "ts", 0);
                     m.senderMemberId = (int) JsonMini.jsonLong(
                             msgObj, "sender", 0);
+                    m.messageId = JsonMini.jsonLong(
+                            msgObj, "message_id", 0);
                     m.outgoing = JsonMini.jsonLong(msgObj, "out", 0) == 1;
                     m.status = JsonMini.jsonString(msgObj, "status");
                     m.text = JsonMini.jsonString(msgObj, "text");

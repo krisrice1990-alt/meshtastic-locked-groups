@@ -113,7 +113,7 @@ def _signup(m, username, node=111):
     return r,verifier,secret
 
 def _auth(m,op,username,secret,**kw):
-    nonce=os.urandom(8).hex()
+    nonce=f"{int(__import__('time').time())}."+os.urandom(8).hex()
     proof=hmac.new(secret,f"mpa1/{op}/{username.lower()}/{nonce}".encode(),hashlib.sha256).hexdigest()
     return _run(m._async_public_op({"op":op,"username":username,"nonce":nonce,"proof":proof,**kw},111))
 
@@ -451,3 +451,29 @@ def test_self_delete_account_proof_gated():
     # Deleted account cannot log back in.
     gone=_run(m._async_public_op({"op":"login_salt","username":"Alice"},111))
     assert "error" in gone
+
+
+def test_proof_replay_refused_after_many_ops_and_when_stale():
+    # Regression: seen nonces were capped at 128, so a captured
+    # admin frame replayed after 128 intervening ops was accepted.
+    import time as _time
+    from meshtastic_locked_groups import public_access as _pa
+    secret = b"s" * 32
+    acct = _pa.Account(username="ReplaySam", salt=b"x" * 16,
+                       verifier=b"v" * 32, account_secret=secret)
+    def proof(op, nonce):
+        return hmac.new(secret, f"mpa1/{op}/replaysam/{nonce}".encode(),
+                        hashlib.sha256).hexdigest()
+    now = int(_time.time())
+    first = f"{now}.aaaa1111bbbb2222"
+    assert acct.check_proof("admin_set_web_setup", first,
+                            proof("admin_set_web_setup", first))
+    for i in range(300):
+        n = f"{now}.{i:016x}"
+        assert acct.check_proof("sync", n, proof("sync", n))
+    assert not acct.check_proof("admin_set_web_setup", first,
+                                proof("admin_set_web_setup", first))
+    stale = f"{now - 8 * 24 * 3600}.cccc3333dddd4444"
+    assert not acct.check_proof("sync", stale, proof("sync", stale))
+    legacy = "eeee5555ffff6666"
+    assert not acct.check_proof("sync", legacy, proof("sync", legacy))

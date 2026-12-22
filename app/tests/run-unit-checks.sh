@@ -8,7 +8,7 @@ trap 'rm -rf "$OUT"' EXIT
 SRC=app/src/main/java/com/meshmessenger/app
 javac -encoding UTF-8 -d "$OUT" "$SRC/Logic.java" "$SRC/Proto.java" "$SRC/MeshLink.java" \
   "$SRC/JsonMini.java" "$SRC/Mlg1.java" "$SRC/LockedBook.java" \
-  "$SRC/PublicAccess.java" \
+  "$SRC/PublicAccess.java" "$SRC/QrEncoder.java" \
   tests/stub/com/meshmessenger/app/Speaker.java tests/UnitChecks.java tests/SimRadioChecks.java \
   tests/LockedChecks.java tests/PublicAccessChecks.java
 java -cp "$OUT" com.meshmessenger.app.UnitChecks

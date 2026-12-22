@@ -124,7 +124,8 @@ public final class PublicAccessChecks {
                 PublicAccess.POLICY_TEXT.contains(
                         "Delete your account in the app")
                 && PublicAccess.POLICY_TEXT.contains(
-                        "exact, approximate (about 1 km), or area only"));
+                        "exact, approximate (about 1 km), or area only")
+                && PublicAccess.POLICY_TEXT.contains("kept 30 days"));
         PublicAccess.applyDeletedAccount(book);
         check("self-delete reply wipes local public state",
                 book.publicUsername.isEmpty()
@@ -132,6 +133,147 @@ public final class PublicAccessChecks {
                 && book.groups.isEmpty()
                 && book.publicContacts.isEmpty()
                 && "Account deleted.".equals(book.publicStatus));
+        // QR invite text + local mute filter (shared Logic).
+        Logic.QrText invite = Logic.parseQrText(
+                Logic.qrInviteText("public-invite-42"));
+        check("public invite qr roundtrip",
+                invite != null && "invite".equals(invite.kind)
+                && "public-invite-42".equals(invite.payload));
+        check("public bundle qr keeps kind apart from invite",
+                "bundle".equals(Logic.parseQrText(
+                        Logic.qrBundleText("{}")).kind)
+                && Logic.parseQrText("MLGQR1:invite:bad:00000000")
+                        == null);
+        check("mute filter hides muted contact names locally",
+                Logic.filterUnmuted(
+                        List.of("Bob", "Carol"),
+                        Logic.parseMuteSet("bob"), name -> name)
+                        .equals(List.of("Carol")));
+        check("unverified receipt label says so plainly",
+                "Delivered (unverified)".equals(Logic.receiptLabel(
+                        Logic.parseReceipt(Logic.buildReceiptText(
+                                "channel_0:1:2", "delivered",
+                                1700000000L, new byte[64])), false)));
+
+
+        check("policy has no typing indicator line",
+                !PublicAccess.POLICY_TEXT.toLowerCase(
+                        java.util.Locale.ROOT).contains("typing"));
+
+        // Public catch-up: sender_member_id + id parsed, next
+        // cursor / has_more surfaced in the status.
+        LockedBook catchBook = new LockedBook();
+        catchBook.publicUsername = "Alice";
+        LockedBook.Group cg = new LockedBook.Group();
+        cg.tagHex = "a1b2c3d4";
+        cg.name = "Bob";
+        cg.kind = "public_private";
+        cg.memberId = 1;
+        cg.memberNames.put(1, "Alice");
+        cg.memberNames.put(2, "Bob");
+        catchBook.groups.put(cg.tagHex, cg);
+        String catchResult = "{\"op\":\"catch_up\","
+                + "\"group_tag\":\"a1b2c3d4\",\"messages\":["
+                + "{\"ts\":1700004000,\"sender_member_id\":2,"
+                + "\"sender\":\"Bob\",\"id\":601,"
+                + "\"text\":\"missed public one\"},"
+                + "{\"ts\":1700004100,\"sender_member_id\":1,"
+                + "\"sender\":\"Alice\",\"id\":602,"
+                + "\"text\":\"my relayed one\"}],"
+                + "\"has_more\":true,\"next_after_ts\":1700004100,"
+                + "\"next_after_id\":602}";
+        check("public catch-up parses ids + cursor status",
+                PublicAccess.applyCatchUp(catchBook, catchResult)
+                && cg.messages.size() == 2
+                && cg.messages.get(0).senderMemberId == 2
+                && cg.messages.get(0).messageId == 601
+                && !cg.messages.get(0).outgoing
+                && cg.messages.get(1).outgoing
+                && cg.messages.get(1).messageId == 602
+                && catchBook.publicStatus.contains("2 missed")
+                && catchBook.publicStatus.contains("More waiting")
+                && catchBook.publicStatus.contains(
+                        "1700004100:602"));
+        check("public catch-up cursor from last local message",
+                LockedBook.catchUpCursor(cg)[0] == 1700004100L
+                && LockedBook.catchUpCursor(cg)[1] == 602L);
+
+
+        check("public catch-up rate error shown, nothing added",
+                PublicAccess.applyCatchUp(catchBook,
+                        "{\"op\":\"catch_up\",\"error\":"
+                                + "\"Too many catch-up requests. "
+                                + "Wait a bit.\"}")
+                && catchBook.publicStatus.contains(
+                        "Too many catch-up")
+                && cg.messages.size() == 2);
+
+        // Admin/head over mesh: role mirrors sync/claim replies,
+        // shown-once bundle/code never persist in the stored reply
+        // or the serialized book.
+        LockedBook adminBook = new LockedBook();
+        adminBook.publicUsername = "Boss";
+        adminBook.accountSecret = new byte[32];
+        PublicAccess.applySync(adminBook,
+                "{\"username\":\"Boss\",\"mesh_role\":\"\","
+                        + "\"mesh_role_body\":\"\",\"contacts\":[],"
+                        + "\"blocked\":[],\"requests_in\":[],"
+                        + "\"requests_out\":[],\"invites\":[],"
+                        + "\"chats\":[]}");
+        check("sync with no binding shows no admin role",
+                adminBook.meshRole.isEmpty());
+        PublicAccess.applyAdminReply(adminBook,
+                "{\"op\":\"admin_claim\",\"mesh_role\":\"head\","
+                        + "\"mesh_role_body\":\"body1\","
+                        + "\"message\":\"head role bound\"}");
+        check("claim reply binds head role in app",
+                "head".equals(adminBook.meshRole)
+                && "body1".equals(adminBook.meshRoleBody));
+        String provResult = "{\"op\":\"admin_provision\","
+                + "\"group_tag\":\"a1b2c3d4\",\"member_id\":2,"
+                + "\"provisioning_bundle\":{\"format\":"
+                + "\"mlg2-provisioning\",\"group_key\":\"SECRETKEY\","
+                + "\"member_secret\":\"SECRET2\"},"
+                + "\"message\":\"Bundle shown once\"}";
+        PublicAccess.applyAdminReply(adminBook, provResult);
+        check("bundle shown once in memory only",
+                adminBook.meshAdminOnceText.contains("SECRETKEY")
+                && !adminBook.meshAdminReply.contains("SECRETKEY")
+                && !adminBook.serialize().contains("SECRETKEY")
+                && !adminBook.serialize().contains("SECRET2"));
+        PublicAccess.applyAdminReply(adminBook,
+                "{\"op\":\"admin_issue_code\","
+                        + "\"claim_code\":\"ABCD-EFGH-JKLM\","
+                        + "\"role\":\"deputy\"}");
+        check("claim code shown once in memory only",
+                "ABCD-EFGH-JKLM".equals(adminBook.meshAdminOnceText)
+                && !adminBook.meshAdminReply.contains("ABCD-EFGH")
+                && !adminBook.serialize().contains("ABCD-EFGH"));
+        PublicAccess.applyAdminReply(adminBook,
+                "{\"op\":\"admin_list\",\"kind\":\"accounts\","
+                        + "\"items\":[{\"username\":\"Bob\","
+                        + "\"status\":\"active\",\"contacts\":1,"
+                        + "\"blocked\":0,\"reports\":0}],"
+                        + "\"total\":1,\"has_more\":false,"
+                        + "\"mesh_role\":\"head\","
+                        + "\"mesh_role_body\":\"body1\"}");
+        check("admin list reply stored without secrets",
+                adminBook.meshAdminReply.contains("Bob")
+                && adminBook.meshAdminStatus.contains("accounts")
+                && LockedBook.deserialize(adminBook.serialize())
+                        .meshRole.equals("head"));
+        PublicAccess.applyAdminReply(adminBook,
+                "{\"op\":\"admin_unbind\",\"mesh_role\":\"\","
+                        + "\"mesh_role_body\":\"\","
+                        + "\"message\":\"Role unbound\"}");
+        check("unbind reply clears admin entry",
+                adminBook.meshRole.isEmpty());
+        check("policy covers admin/head over mesh",
+                PublicAccess.POLICY_TEXT.contains(
+                        "claim code")
+                && PublicAccess.POLICY_TEXT.contains(
+                        "account alone grants no"));
+
         System.out.println("PublicAccessChecks: " + passed + " passed");
     }
 

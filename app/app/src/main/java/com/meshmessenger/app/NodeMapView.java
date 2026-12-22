@@ -37,6 +37,41 @@ public class NodeMapView extends View {
     }
 
     private static final int TILE = 256;
+    // Offline download caps: tile count AND estimated bytes.
+    // Over either cap the plan says so and nothing downloads --
+    // never a silent partial area.
+    public static final int MAX_DOWNLOAD_TILES = 900;
+    public static final long AVG_TILE_BYTES = 18000L;
+    public static final long MAX_DOWNLOAD_BYTES =
+            15L * 1024L * 1024L;
+    // Disk tile cache cap; oldest tiles are pruned past it.
+    public static final long MAX_DISK_CACHE_BYTES =
+            64L * 1024L * 1024L;
+    public static final String TILE_URL_TEMPLATE =
+            "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+    // OSM tile policy: identify the app + current version.
+    // Keep in step with android:versionName in the manifest.
+    public static final String TILE_USER_AGENT =
+            "MeshMessenger/1.36 (Android; node map)";
+
+    public interface DownloadCallback {
+        void onProgress(int done, int failed, int cached,
+                        int total);
+        void onComplete(int done, int failed, int cached,
+                        int total);
+    }
+
+    // One offline-area plan: what would download, what it is
+    // estimated to cost, and plainly why not when over a cap.
+    public static final class DownloadPlan {
+        public java.util.List<Logic.Tile> tiles =
+                new ArrayList<>();
+        public long tileCount;
+        public long estimatedBytes;
+        public int cachedCount;
+        public boolean overCap;
+        public String status = "";
+    }
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService fetchPool = Executors.newFixedThreadPool(4);
@@ -55,9 +90,9 @@ public class NodeMapView extends View {
     private List<Engine.Person> nodes = new ArrayList<>();
     private Listener listener;
     private int selectedNum = 0;
-    private double centerLat = 49.1828d;   // Deer Lake default
-    private double centerLon = -57.4154d;
-    private int zoom = 11;
+    private double centerLat = 0.0d;   // generic world default
+    private double centerLon = 0.0d;
+    private int zoom = 3;
     private boolean fittedOnce = false;
     private boolean anyTileDrawn = false;
     private float density = 1.0f;
@@ -68,6 +103,10 @@ public class NodeMapView extends View {
 
     public NodeMapView(Context context) {
         super(context);
+        // Keep the disk cache inside its cap from the start.
+        fetchPool.execute(new Runnable() {
+            @Override public void run() { pruneDiskCache(); }
+        });
         density = context.getResources().getDisplayMetrics().density;
         setBackgroundColor(Color.rgb(13, 20, 28));
         setContentDescription("Node map. Drag to move, pinch to zoom, tap a marker for node details.");
@@ -99,6 +138,174 @@ public class NodeMapView extends View {
         invalidate();
     }
 
+    // Plan an offline download of this area: exact tile count,
+    // estimated bytes, how many are already cached, and a plain
+    // refusal when either cap would be passed.
+    public DownloadPlan downloadPlan() {
+        DownloadPlan plan = new DownloadPlan();
+        int zoomMin = Math.max(3, zoom - 2);
+        int zoomMax = Math.min(16, zoom + 2);
+        long count = Logic.offlineTileCount(
+                centerLat, centerLon, zoomMin, zoomMax, 25.0d);
+        plan.tileCount = Math.max(0, count);
+        plan.estimatedBytes = Logic.estimateOfflineBytes(
+                plan.tileCount, AVG_TILE_BYTES);
+        if (count < 0) {
+            plan.overCap = true;
+            plan.status = "That map area cannot be planned.";
+            return plan;
+        }
+        if (count > MAX_DOWNLOAD_TILES
+                || plan.estimatedBytes > MAX_DOWNLOAD_BYTES) {
+            plan.overCap = true;
+            plan.status = "Area too big to download: " + count
+                    + " tiles, about "
+                    + Logic.formatByteSize(plan.estimatedBytes)
+                    + " (cap " + MAX_DOWNLOAD_TILES + " tiles / "
+                    + Logic.formatByteSize(MAX_DOWNLOAD_BYTES)
+                    + "). Zoom in and try a smaller area. "
+                    + "Nothing was downloaded.";
+            return plan;
+        }
+        java.util.List<Logic.Tile> tiles = Logic.offlineTiles(
+                centerLat, centerLon, zoomMin, zoomMax, 25.0d,
+                MAX_DOWNLOAD_TILES);
+        if (tiles == null) {
+            plan.overCap = true;
+            plan.status = "Area too big to download. "
+                    + "Nothing was downloaded.";
+            return plan;
+        }
+        plan.tiles = tiles;
+        for (Logic.Tile t : tiles) {
+            if (tileFile(t.z, t.x, t.y).exists()) {
+                plan.cachedCount++;
+            }
+        }
+        plan.status = tiles.size() + " tiles, about "
+                + Logic.formatByteSize(plan.estimatedBytes)
+                + " from OpenStreetMap ("
+                + plan.cachedCount + " already cached, "
+                + (tiles.size() - plan.cachedCount)
+                + " to download).";
+        return plan;
+    }
+
+    // Download this area at home for offline use. Returns the
+    // plan straight away; progress and completion (done /
+    // failed / cached counts) arrive on the callback, on the
+    // UI thread. Over a cap: returns the refused plan and
+    // downloads nothing. A partial result is reported as
+    // partial -- never passed off as complete.
+    public DownloadPlan downloadArea(
+            final DownloadCallback callback) {
+        final DownloadPlan plan = downloadPlan();
+        if (plan.overCap || plan.tiles.isEmpty()) {
+            if (callback != null) {
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        callback.onComplete(0, 0, 0, 0);
+                    }
+                });
+            }
+            return plan;
+        }
+        final int total = plan.tiles.size();
+        final java.util.concurrent.atomic.AtomicInteger done =
+                new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger failed =
+                new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger cached =
+                new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger finished =
+                new java.util.concurrent.atomic.AtomicInteger();
+        for (final Logic.Tile t : plan.tiles) {
+            fetchPool.execute(new Runnable() {
+                @Override public void run() {
+                    int result = fetchTileResult(t.z, t.x, t.y);
+                    if (result == TILE_CACHED) {
+                        cached.incrementAndGet();
+                    } else if (result == TILE_DONE) {
+                        done.incrementAndGet();
+                    } else {
+                        failed.incrementAndGet();
+                    }
+                    final int d = done.get();
+                    final int f = failed.get();
+                    final int c = cached.get();
+                    final boolean last =
+                            finished.incrementAndGet() >= total;
+                    if (last) {
+                        pruneDiskCache();
+                    }
+                    if (callback != null) {
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (last) {
+                                    callback.onComplete(d, f, c,
+                                            total);
+                                } else {
+                                    callback.onProgress(d, f, c,
+                                            total);
+                                }
+                            }
+                        });
+                    }
+                    if (last) {
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                invalidate();
+                            }
+                        });
+                    }
+                }
+            });
+        }
+        return plan;
+    }
+
+    // Disk cache size cap: delete oldest tiles (by last use /
+    // write time) until the cache fits again.
+    public void pruneDiskCache() {
+        File root = new File(getContext().getCacheDir(),
+                "osm-tiles");
+        java.util.List<File> files = new ArrayList<>();
+        collectFiles(root, files);
+        long total = 0;
+        for (File f : files) {
+            total += f.length();
+        }
+        if (total <= MAX_DISK_CACHE_BYTES) {
+            return;
+        }
+        files.sort((a, b) -> Long.compare(
+                a.lastModified(), b.lastModified()));
+        for (File f : files) {
+            if (total <= MAX_DISK_CACHE_BYTES) {
+                break;
+            }
+            long len = f.length();
+            if (f.delete()) {
+                total -= len;
+            }
+        }
+    }
+
+    private static void collectFiles(File dir,
+                                     java.util.List<File> out) {
+        File[] children = dir.listFiles();
+        if (children == null) {
+            return;
+        }
+        for (File child : children) {
+            if (child.isDirectory()) {
+                collectFiles(child, out);
+            } else {
+                out.add(child);
+            }
+        }
+    }
+
     public void zoomBy(int delta) {
         int next = Logic.clampZoom(zoom + delta);
         if (next != zoom) {
@@ -119,7 +326,7 @@ public class NodeMapView extends View {
     }
 
     // Frame every positioned node (own node included). One node:
-    // centre on it at a useful zoom. None: keep Deer Lake view.
+    // centre on it at a useful zoom. None: keep the generic view.
     public void fitToNodes() {
         double minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
         int count = 0;
@@ -355,6 +562,10 @@ public class NodeMapView extends View {
     }
 
     // ---- tile cache: memory -> disk -> HTTPS (OSM) ----
+    static final int TILE_DONE = 1;
+    static final int TILE_CACHED = 2;
+    static final int TILE_FAILED = 3;
+
     private Bitmap tile(int z, int x, int y) {
         String key = z + "/" + x + "/" + y;
         synchronized (memoryCache) {
@@ -365,13 +576,41 @@ public class NodeMapView extends View {
         if (file.exists()) {
             Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath());
             if (bmp != null) {
+                // Mark recent use for oldest-first pruning, but
+                // not on every redraw.
+                if (System.currentTimeMillis() - file.lastModified()
+                        > 86400000L) {
+                    file.setLastModified(System.currentTimeMillis());
+                }
                 synchronized (memoryCache) { memoryCache.put(key, bmp); }
                 return bmp;
             }
         }
         if (!failed.contains(key) && inFlight.add(key)) {
             fetchPool.execute(new Runnable() {
-                @Override public void run() { fetchTile(z, x, y, key, file); }
+                @Override public void run() {
+                    try {
+                        if (fetchTileResult(z, x, y) == TILE_FAILED) {
+                            failed.add(key);
+                            // Retry a failed tile on the next
+                            // zoom/pan cycle, not in a hot loop:
+                            // clear the failure after a minute.
+                            ui.postDelayed(new Runnable() {
+                                @Override public void run() {
+                                    failed.remove(key);
+                                }
+                            }, 60000L);
+                        } else {
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    invalidate();
+                                }
+                            });
+                        }
+                    } finally {
+                        inFlight.remove(key);
+                    }
+                }
             });
         }
         return null;
@@ -383,53 +622,73 @@ public class NodeMapView extends View {
         return new File(dir, y + ".png");
     }
 
-    private void fetchTile(int z, int x, int y, String key, File file) {
+    // One tile, synchronously: already on disk (cached), fetched
+    // and stored (done), or failed. Used by the map's async
+    // path and by offline downloads, which count the results.
+    int fetchTileResult(int z, int x, int y) {
+        String key = z + "/" + x + "/" + y;
+        File file = tileFile(z, x, y);
+        if (file.exists()) {
+            Bitmap bmp = BitmapFactory.decodeFile(
+                    file.getAbsolutePath());
+            if (bmp != null) {
+                synchronized (memoryCache) {
+                    memoryCache.put(key, bmp);
+                }
+                return TILE_CACHED;
+            }
+        }
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("https://tile.openstreetmap.org/"
-                    + z + "/" + x + "/" + y + ".png");
-            conn = (HttpURLConnection) url.openConnection();
+            String address = Logic.tileUrl(TILE_URL_TEMPLATE,
+                    new Logic.Tile(z, x, y));
+            if (address == null) {
+                return TILE_FAILED;
+            }
+            conn = (HttpURLConnection) new URL(address)
+                    .openConnection();
             conn.setConnectTimeout(6000);
             conn.setReadTimeout(8000);
-            // OSM tile policy: identify the app, cache, no bulk use.
-            conn.setRequestProperty("User-Agent",
-                    "MeshMessenger/1.24 (Android; node map)");
+            // OSM tile policy: identify the app, cache, no bulk
+            // use beyond the capped offline area above.
+            conn.setRequestProperty("User-Agent", TILE_USER_AGENT);
             if (conn.getResponseCode() != 200) {
-                failed.add(key);
-                return;
+                return TILE_FAILED;
             }
             InputStream in = conn.getInputStream();
-            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            java.io.ByteArrayOutputStream out =
+                    new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
             in.close();
             byte[] bytes = out.toByteArray();
-            Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+            Bitmap bmp = BitmapFactory.decodeByteArray(
+                    bytes, 0, bytes.length);
             if (bmp == null) {
-                failed.add(key);
-                return;
+                return TILE_FAILED;
             }
             try {
                 file.getParentFile().mkdirs();
-                FileOutputStream fos = new FileOutputStream(file);
+                // Write beside then rename, so a parallel fetch
+                // of the same tile never leaves a torn file.
+                File tmp = new File(file.getParentFile(),
+                        file.getName() + "."
+                                + Thread.currentThread().getId()
+                                + ".tmp");
+                FileOutputStream fos = new FileOutputStream(tmp);
                 fos.write(bytes);
                 fos.close();
+                if (!tmp.renameTo(file)) {
+                    tmp.delete();
+                }
             } catch (Exception ignored) {
             }
             synchronized (memoryCache) { memoryCache.put(key, bmp); }
-            ui.post(new Runnable() {
-                @Override public void run() { invalidate(); }
-            });
+            return TILE_DONE;
         } catch (Exception e) {
-            failed.add(key);
-            // Retry a failed tile on the next zoom/pan cycle, not
-            // in a hot loop: clear failures after a minute.
-            ui.postDelayed(new Runnable() {
-                @Override public void run() { failed.remove(key); }
-            }, 60000L);
+            return TILE_FAILED;
         } finally {
-            inFlight.remove(key);
             if (conn != null) conn.disconnect();
         }
     }

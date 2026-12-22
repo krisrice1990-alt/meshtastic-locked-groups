@@ -1,19 +1,22 @@
 {
+  "domain": "meshtastic_locked_groups",
+  "name": "Meshtastic Locked Groups",
   "after_dependencies": [
     "meshtastic"
   ],
-  "codeowners": [],
+  "codeowners": [
+    "@krisrice1990-alt"
+  ],
   "config_flow": true,
+  "dependencies": [
+    "http"
+  ],
   "documentation": "https://github.com/krisrice1990-alt/meshtastic-locked-groups",
-  "domain": "meshtastic_locked_groups",
   "integration_type": "hub",
   "iot_class": "local_push",
-  "name": "Meshtastic Locked Groups",
+  "issue_tracker": "https://github.com/krisrice1990-alt/meshtastic-locked-groups/issues",
   "requirements": [
     "cryptography>=42.0.0"
   ],
-  "version": "0.5.0",
-  "dependencies": [
-    "http"
-  ]
+  "version": "0.6.1"
 }
