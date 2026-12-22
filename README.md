@@ -41,7 +41,10 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   travels in the message. A small group tag identifies the chat block.
   Nobody else on the mesh can read it in transit. Home Assistant unlocks
   it into the right block and relays it back out locked with the group
-  key, which is the copy group members read.
+  key, which is the copy group members read — unless every other
+  member has checked in from the app recently (presence, below), in
+  which case they read it off Home Assistant and the second mesh
+  crossing is skipped.
 - One private **transport channel** on the gateway carries every locked
   group, so the number of groups is not limited by the radio's 8
   channel slots. Gateway slots used: public/emergency + transport = 2,
@@ -58,7 +61,7 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   and websocket commands. The `meshtastic_locked_groups_message` event
   carries ids only, never message text.
 
-## Roles, setup page, applications, recovery, private chat (v0.3.2)
+## Roles, setup page, applications, recovery, private chat (v0.3.3)
 
 - **Roles:** Home Assistant admins are over everything. Each body
   (club/department) has heads who run only their own body: create
@@ -238,6 +241,21 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
 
 ## Status
 
+v0.3.3: presence check-in so locked chat only relays over the mesh
+when needed. The app checks in ("I'm here" only — no location, no
+content) on login/resume and every 2 minutes while logged in; a
+check-in counts fresh for 5 minutes on the server clock. Locked
+group/private chat relays back over the mesh only if a member other
+than the sender has not checked in fresh (stale, absent, radio-only
+with no HA login, or app closed all count as needing it). Presence
+is memory-only: an HA restart means unknown, so it relays until apps
+check back in. Nobody sees anyone else's presence; diagnostics show
+a count only. Public/emergency, key rotation, and provisioning
+always send. Config option `always_relay` forces the old
+always-relay behaviour. Repeated downlinks are dropped by counter
+in the app; server history and the mesh chat block stay separate
+views.
+
 v0.3.2 (private repo, on top of the v0.3.1 private_requests fix).
 Completeness audit of v0.3.0 found and
 fixed: the config flow crashed building its form (stray arguments in
@@ -274,7 +292,7 @@ could add themselves to a room in their body and read its history
 tokens carry a random nonce, verified emergency rebroadcasts are
 labelled by authorized node number not claimed name, and contact
 registration is serialized against concurrent double-registration.
-Offline tests pass (52: protocol,
+Offline tests pass (54: protocol,
 access control, wiring regressions). Not yet proven on a live Home
 Assistant or live radios. The app side (locking on the phone,
 provisioning import, group chat blocks) is a separate build that must

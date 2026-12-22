@@ -67,9 +67,15 @@ Derived keys use HKDF-SHA256, output 32 bytes:
    counters rejected; out-of-order within a window accepted, because
    mesh delivery reorders).
 3. Home Assistant stores it in that group's sealed history and relays
-   it as a downlink on the transport channel.
+   it as a downlink on the transport channel — unless every member
+   other than the sender has checked in fresh from the app
+   (`check_in` action, "I'm here" only, every 2 min, fresh 5 min,
+   server clock), in which case they read it off Home Assistant and
+   no downlink is sent. Unknown/stale/radio-only members always get
+   the relay. Key updates are never presence-gated.
 4. Member apps open the downlink and file it in that group's chat
-   block. Apps ignore uplinks and other groups' envelopes. Apps must
+   block. Repeated downlinks are dropped by counter; server history
+   is a separate view. Apps ignore uplinks and other groups' envelopes. Apps must
    track downlink and key-update counters per group and reject repeats
    and old-epoch envelopes, the same replay rule Home Assistant applies
    to uplinks, and persist those counters across restarts.

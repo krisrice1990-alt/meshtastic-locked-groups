@@ -58,7 +58,8 @@ proposed upstream.
    warnings share one public channel (sorted by EMERGENCY: prefix),
    so the gateway uses 2 of 8 slots and the rest stay free.
    The real limit becomes mesh airtime: every group message crosses
-   the mesh twice (uplink + relay downlink).
+   the mesh twice (uplink + relay downlink) — unless presence
+   check-ins say every other member is online (see Relay model).
 9. **Hide node names and positions from the public** — setup, not
    code. Position precision none on public/emergency, generic node
    names, department nodes unselected upstream. A node broadcasting
@@ -72,6 +73,16 @@ proposed upstream.
   one history of record, at the cost of double airtime and Home
   Assistant/gateway being required for group delivery. Public and
   emergency plain channels keep working without HA.
+- **Presence check-in (v0.3.3)**: the app says "I'm here" (no
+  location/content) on login/resume and every 2 min while logged
+  in; fresh = 5 min on the server clock, memory-only. Locked
+  group/private chat relays over the mesh only if a member other
+  than the sender is not fresh (stale/absent/radio-only/app-closed
+  all relay). All fresh = they read off HA, second crossing
+  skipped, history still stored. HA restart = nobody present =
+  relay. Presence is private (counts in diagnostics only, never
+  in member payloads). Key rotation/provisioning/public/emergency
+  always send. `always_relay` config forces relay every time.
 - **Text envelopes, not a custom portnum**: upstream send is text-only,
   so locked traffic rides as text on the transport channel. Base85
   keeps the size cost down (114/108 byte messages).

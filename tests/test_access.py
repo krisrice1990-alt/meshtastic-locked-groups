@@ -454,3 +454,41 @@ def test_private_requests_pushed_031_shape_superset():
     assert incoming["username"] == "sam"
     assert state.private_requests_for("") == []
     assert state.private_requests_for("u-stranger") == []
+
+
+def test_presence_relay_decision():
+    # Members: (member_id, user_id, revoked). Sender is member 1.
+    presence = access.PresenceTracker(fresh_seconds=300)
+    members = [(1, "u-sender", False), (2, "u-a", False),
+               (3, "u-b", False)]
+    # Nobody checked in (e.g. just after HA restart): relay.
+    assert presence.relay_needed(members, 1, now=1000)
+    # Sender checking in does not count for the others.
+    presence.check_in("u-sender", now=1000)
+    assert presence.relay_needed(members, 1, now=1000)
+    # One fresh, one absent: relay.
+    presence.check_in("u-a", now=1000)
+    assert presence.relay_needed(members, 1, now=1000)
+    # All other members fresh: no relay, they read off HA.
+    presence.check_in("u-b", now=1000)
+    assert not presence.relay_needed(members, 1, now=1000)
+    assert not presence.relay_needed(members, 1, now=1299)
+    # Stale at the freshness edge: relay again.
+    assert presence.relay_needed(members, 1, now=1300)
+    # Radio-only member (no HA user id) always needs the relay.
+    assert presence.relay_needed(
+        [(1, "u-sender", False), (2, None, False)], 1, now=1000)
+    # Revoked members and a group of only the sender: no relay.
+    assert not presence.relay_needed(
+        [(1, "u-sender", False), (2, None, True)], 1, now=1000)
+    assert not presence.relay_needed([(1, "u-sender", False)], 1, now=1000)
+    # Private chat is a group of two: same rule either direction.
+    pair = [(1, "u-a", False), (2, "u-b", False)]
+    assert not presence.relay_needed(pair, 1, now=1000)
+    assert presence.relay_needed(pair, 2, now=2000)
+    # Always-relay config overrides fresh presence.
+    assert presence.relay_needed(members, 1, now=1000, always_relay=True)
+    # Empty check-in records nobody; counts prune stale entries.
+    presence.check_in("", now=1000)
+    assert presence.fresh_count(now=1000) == 3
+    assert presence.fresh_count(now=2000) == 0

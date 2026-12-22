@@ -33,6 +33,7 @@ from homeassistant.helpers.storage import Store
 from . import access as access_mod
 from . import protocol
 from .const import (
+    CONF_ALWAYS_RELAY,
     CONF_AUTHORIZED_EMERGENCY_NODES,
     CONF_EMERGENCY_CHANNEL,
     CONF_FALLBACK_CHANNELS,
@@ -50,6 +51,8 @@ from .const import (
     DEFAULT_TRANSPORT_CHANNEL,
     DOMAIN,
     EVENT_MESSAGE,
+    PRESENCE_CHECK_IN_SECONDS,
+    PRESENCE_FRESH_SECONDS,
     STORAGE_VERSION,
     UPSTREAM_SEND_SERVICE,
     UPSTREAM_TEXT_EVENT,
@@ -100,11 +103,17 @@ class LockedGroupsManager:
         self.notify_service = str(config.get(CONF_NOTIFY_SERVICE) or "")
         self.public_base_url = str(config.get(CONF_PUBLIC_BASE_URL) or "").rstrip("/")
         self.trust_proxy = bool(config.get(CONF_TRUST_PROXY, False))
+        self.always_relay = bool(config.get(CONF_ALWAYS_RELAY, False))
+        # Presence check-ins: memory only, never persisted.  Restart
+        # = nobody present = relay, the safe side.
+        self.presence = access_mod.PresenceTracker(PRESENCE_FRESH_SECONDS)
         self.access = access_mod.AccessState()
         self.limiter = access_mod.RateLimiter()
         self.counters = {"failed_envelopes": 0, "replay_drops": 0,
                          "unknown_group": 0, "stale_epoch": 0,
-                         "fallback_rebroadcasts": 0, "locked_accepted": 0}
+                         "fallback_rebroadcasts": 0, "locked_accepted": 0,
+                         "relay_sent": 0, "relay_skipped_presence": 0,
+                         "check_ins": 0}
         self._seen_packet_ids: set[tuple[int, int]] = set()
         # Serializes add-member / application-approval so two
         # concurrent calls cannot both register the same verified
@@ -1049,10 +1058,43 @@ class LockedGroupsManager:
             "pending_private_requests": sum(
                 1 for r in self.access.private_requests.values()
                 if r.status == "pending"),
+            "presence_fresh": self.presence.fresh_count(),
+            "always_relay": self.always_relay,
             "counters": dict(self.counters),
             "audit_entries": len(self.access.audit.entries),
         }
 
+
+    # -- presence ----------------------------------------------------------
+
+    async def async_check_in(self, actor: str, source: str = "") -> dict:
+        """Record "I'm here" for the logged-in user.  Nothing else.
+
+        No location, no content, no audit entry (that would flood
+        the bounded audit log), and the reply carries only the
+        timing numbers — never anyone else's presence.
+        """
+        if not actor:
+            raise Unauthorized
+        if not self.limiter.allow(f"check-in:{actor}", 120, 3600):
+            raise HomeAssistantError("too many check-ins; wait")
+        self.presence.check_in(actor)
+        self.counters["check_ins"] += 1
+        return {"checked_in": True,
+                "interval_seconds": PRESENCE_CHECK_IN_SECONDS,
+                "fresh_seconds": PRESENCE_FRESH_SECONDS}
+
+    def relay_needed(self, group: Group,
+                     sender_member_id: int = 0) -> bool:
+        """Locked chat goes back over the mesh only if a member
+        other than the sender has not checked in fresh.  Chat only:
+        key rotation / provisioning / public / emergency never ask
+        this — they always send."""
+        return self.presence.relay_needed(
+            [(m.member_id, m.user_id, m.revoked)
+             for m in group.members.values()],
+            sender_member_id=sender_member_id,
+            always_relay=self.always_relay)
 
     # -- sending -----------------------------------------------------------
 
@@ -1067,20 +1109,36 @@ class LockedGroupsManager:
     async def async_send_group_text(
         self, group: Group, text: str, sender_member_id: int = 0,
         store_history: bool = True,
-    ) -> None:
-        envelope = protocol.seal_downlink(
-            group_key=group.group_key, group_tag=group.tag, epoch=group.epoch,
-            counter=group.next_downlink_counter(),
-            sender_member_id=sender_member_id,
-            timestamp=int(time.time()), text=text,
-        )
-        await self.async_save_state()
-        await self._async_send_mesh_text(envelope, self.transport_channel)
+    ) -> bool:
+        """Store locked chat; relay it over the mesh only if needed.
+
+        Returns True if it went out over the mesh.  When every
+        other member is fresh checked in they read it off HA, so
+        the second mesh crossing is skipped.  History is stored
+        either way (unless the caller already stored the uplink).
+        """
+        relayed = False
+        if self.relay_needed(group, sender_member_id):
+            envelope = protocol.seal_downlink(
+                group_key=group.group_key, group_tag=group.tag,
+                epoch=group.epoch,
+                counter=group.next_downlink_counter(),
+                sender_member_id=sender_member_id,
+                timestamp=int(time.time()), text=text,
+            )
+            await self.async_save_state()
+            await self._async_send_mesh_text(
+                envelope, self.transport_channel)
+            self.counters["relay_sent"] += 1
+            relayed = True
+        else:
+            self.counters["relay_skipped_presence"] += 1
         if store_history:
             await self._async_store_group_record(
                 group, sender_member_id=sender_member_id, text=text,
                 direction="out",
             )
+        return relayed
 
     async def async_send_plain(self, channel_kind: str, text: str) -> None:
         channel = (

@@ -120,6 +120,61 @@ class RateLimiter:
         return True
 
 
+class PresenceTracker:
+    """Ephemeral "I'm here" check-ins, keyed by HA user id.
+
+    Memory only on purpose: nothing persisted, no location, no
+    content.  After an HA restart nobody is present, so locked chat
+    relays over the mesh again until apps check back in — unknown
+    always means relay, never silence.  Presence is private: callers
+    may expose counts, never another user's last-seen.
+    """
+
+    def __init__(self, fresh_seconds: float = 300) -> None:
+        self.fresh_seconds = float(fresh_seconds)
+        self._seen: dict[str, float] = {}
+
+    def check_in(self, user_id: str, now: float | None = None) -> None:
+        if user_id:
+            self._seen[str(user_id)] = time.time() if now is None else now
+
+    def is_fresh(self, user_id: str | None,
+                 now: float | None = None) -> bool:
+        if not user_id:
+            return False
+        seen = self._seen.get(str(user_id))
+        if seen is None:
+            return False
+        now = time.time() if now is None else now
+        return now - seen < self.fresh_seconds
+
+    def fresh_count(self, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        self._seen = {u: t for u, t in self._seen.items()
+                      if now - t < self.fresh_seconds}
+        return len(self._seen)
+
+    def relay_needed(self, members, sender_member_id: int = 0,
+                     now: float | None = None,
+                     always_relay: bool = False) -> bool:
+        """True if locked chat must go back out over the mesh.
+
+        ``members`` is an iterable of (member_id, user_id, revoked).
+        Relay unless every member other than the sender is fresh
+        checked in.  A member with no HA user id (radio-only), a
+        stale check-in, or no check-in at all counts as needing the
+        relay.  No other members = nobody to relay to.
+        """
+        if always_relay:
+            return True
+        for member_id, user_id, revoked in members:
+            if revoked or member_id == sender_member_id:
+                continue
+            if not self.is_fresh(user_id, now):
+                return True
+        return False
+
+
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 

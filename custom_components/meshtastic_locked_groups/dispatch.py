@@ -25,6 +25,10 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
     if data.get("group_tag"):
         group = manager.group_by_tag_hex(str(data["group_tag"]))
 
+    if action == "check_in":
+        # Presence only: "I'm here", no location/content.  Needs a
+        # real logged-in user; an admin flag alone is not a person.
+        return await manager.async_check_in(actor, source)
     if action == "me":
         return manager.me_payload(user_id, is_admin)
     if action == "set_my_contact":

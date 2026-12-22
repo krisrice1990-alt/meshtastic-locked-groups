@@ -191,3 +191,38 @@ def test_verified_emergency_name_bound_to_node():
                     "async def _async_handle_transport")
     assert "authorized node" in body
     assert body.index("authorized node") < body.index("from_long_name")
+
+
+def test_presence_check_in_and_relay_wiring():
+    dispatch = _source("dispatch.py")
+    init = _source("__init__.py")
+    assert 'action == "check_in"' in dispatch
+    assert "async_check_in(actor, source)" in dispatch
+    # Chat relay is presence-gated in the one send path both the
+    # mesh-uplink relay and the websocket send go through.
+    body = _segment(init, "async def async_send_group_text",
+                    "async def async_send_plain")
+    assert "self.relay_needed(group, sender_member_id)" in body
+    assert "relay_skipped_presence" in body
+    # Control paths never ask presence: rotation always sends,
+    # public/emergency always send.
+    rotate = _segment(init, "async def async_rotate_group",
+                      "# -- receiving")
+    assert "relay_needed" not in rotate
+    plain = _segment(init, "async def async_send_plain",
+                     "async def async_rotate_group")
+    assert "relay_needed" not in plain
+    # Presence is memory-only and never in member-facing payloads.
+    assert "self.presence = access_mod.PresenceTracker" in init
+    me = _segment(init, "def me_payload", "def diagnostics")
+    assert "presence" not in me and "last_seen" not in me
+    # Check-in reply carries timing only, no other user's presence;
+    # diagnostics expose a count, not identities.
+    check = _segment(init, "async def async_check_in",
+                     "def relay_needed")
+    assert "interval_seconds" in check and "fresh_seconds" in check
+    assert "self.audit" not in check
+    assert '"presence_fresh": self.presence.fresh_count()' in init
+    # Always-relay config option wired through flow + manager.
+    assert "CONF_ALWAYS_RELAY" in _source("config_flow.py")
+    assert "self.always_relay" in init
