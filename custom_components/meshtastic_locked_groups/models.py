@@ -37,6 +37,11 @@ class Member:
     role: str = "worker"
     revoked: bool = False
     seen_counters: list[int] = field(default_factory=list)
+    # Provisioning bundle disclosure: shown once, then only an explicit
+    # audited head/admin reissue shows it again.  0 = never shown
+    # (members from before this field get one first show on upgrade).
+    bundle_shown_at: int = 0
+    bundle_shown_by: str = ""
 
     def check_and_record_counter(self, counter: int) -> bool:
         """Return False for a replayed or ancient counter."""
@@ -60,6 +65,8 @@ class Member:
             "role": self.role,
             "revoked": self.revoked,
             "seen_counters": self.seen_counters,
+            "bundle_shown_at": self.bundle_shown_at,
+            "bundle_shown_by": self.bundle_shown_by,
         }
 
     @classmethod
@@ -73,6 +80,8 @@ class Member:
             role=str(data.get("role", "worker")),
             revoked=bool(data.get("revoked", False)),
             seen_counters=[int(c) for c in data.get("seen_counters", [])],
+            bundle_shown_at=int(data.get("bundle_shown_at", 0)),
+            bundle_shown_by=str(data.get("bundle_shown_by", "")),
         )
 
 
@@ -141,6 +150,17 @@ class Group:
                 )
             )
         return envelopes
+
+    def claim_bundle(self, member: Member, actor: str,
+                     reissue: bool = False) -> dict[str, Any] | None:
+        """Shown-once bundle disclosure.  First show marks the member;
+        a repeat returns None unless reissue=True (callers restrict
+        reissue to head/admin and audit it)."""
+        if member.bundle_shown_at and not reissue:
+            return None
+        member.bundle_shown_at = int(time.time())
+        member.bundle_shown_by = actor
+        return self.provisioning_bundle(member)
 
     def provisioning_bundle(self, member: Member) -> dict[str, Any]:
         """Everything one member app needs.  Contains secrets: hand it to
@@ -273,3 +293,22 @@ def parse_channel_slots(raw: Any) -> list[int]:
         if value not in slots:
             slots.append(value)
     return slots
+
+
+def fallback_rebroadcast(kind: str, text: str, name: str,
+                         verified: bool) -> tuple[str, str]:
+    """(channel_kind, wire_text) for a fallback-slot message.
+
+    Emergency is verified only from an authorized, signed node.  An
+    unverified EMERGENCY:-labelled fallback message must not go back
+    out as a trusted emergency warning with a spoofable name: it is
+    rebroadcast on the plain public channel, labelled unverified,
+    with no EMERGENCY: prefix for apps to sort as a warning.
+    """
+    clean_name = "".join(c for c in str(name or "") if c.isprintable())[:32]
+    clean_name = clean_name or "public"
+    if kind == "emergency" and verified:
+        return "emergency", f"{EMERGENCY_PREFIX}{clean_name}: {text}"
+    if kind == "emergency":
+        return "public", f"UNVERIFIED emergency claim from {clean_name}: {text}"
+    return "public", f"{clean_name}: {text}"

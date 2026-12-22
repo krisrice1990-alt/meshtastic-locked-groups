@@ -17,6 +17,7 @@ entity states that every Home Assistant user can see.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -41,6 +42,7 @@ from .const import (
     CONF_PUBLIC_BASE_URL,
     CONF_PUBLIC_CHANNEL,
     CONF_TRANSPORT_CHANNEL,
+    CONF_TRUST_PROXY,
     DEFAULT_EMERGENCY_CHANNEL,
     DEFAULT_FALLBACK_CHANNELS,
     DEFAULT_HISTORY_SIZE,
@@ -57,6 +59,7 @@ from .models import (
     Group,
     classify_plain,
     create_group,
+    fallback_rebroadcast,
     parse_channel_slots,
 )
 
@@ -96,12 +99,17 @@ class LockedGroupsManager:
         self._history: dict[str, list[dict[str, Any]]] = {}
         self.notify_service = str(config.get(CONF_NOTIFY_SERVICE) or "")
         self.public_base_url = str(config.get(CONF_PUBLIC_BASE_URL) or "").rstrip("/")
+        self.trust_proxy = bool(config.get(CONF_TRUST_PROXY, False))
         self.access = access_mod.AccessState()
         self.limiter = access_mod.RateLimiter()
         self.counters = {"failed_envelopes": 0, "replay_drops": 0,
                          "unknown_group": 0, "stale_epoch": 0,
                          "fallback_rebroadcasts": 0, "locked_accepted": 0}
         self._seen_packet_ids: set[tuple[int, int]] = set()
+        # Serializes add-member / application-approval so two
+        # concurrent calls cannot both register the same verified
+        # contact (check-then-upsert across awaits).
+        self._contact_lock = asyncio.Lock()
         self._fallback_rebroadcast_at: dict[Any, float] = {}
 
     # -- persistence -----------------------------------------------------
@@ -202,6 +210,12 @@ class LockedGroupsManager:
                 best = "worker"
         return best
 
+    def bodies_with_role(self, user_id: str | None,
+                         roles: tuple[str, ...]) -> set[str]:
+        bodies = {(g.body_id or g.tag_hex) for g in self.groups.values()}
+        return {b for b in bodies
+                if self.role_in_body(b, user_id) in roles}
+
     def can(self, user_id: str | None, is_admin: bool, action: str,
             group: Group) -> bool:
         if is_admin:
@@ -218,15 +232,92 @@ class LockedGroupsManager:
                                node_id: int | None = None,
                                user_id: str | None = None,
                                role: str = "worker",
-                               email: str = "", username: str = ""):
+                               email: str = "", username: str = "",
+                               actor: str = "", is_admin: bool = False):
+        async with self._contact_lock:
+            return await self._async_add_member_locked(
+                group, name, node_id=node_id, user_id=user_id, role=role,
+                email=email, username=username, actor=actor,
+                is_admin=is_admin)
+
+    async def _async_add_member_locked(self, group: Group, name: str, *,
+                                       node_id: int | None = None,
+                                       user_id: str | None = None,
+                                       role: str = "worker",
+                                       email: str = "", username: str = "",
+                                       actor: str = "",
+                                       is_admin: bool = False):
+        actor_role = self.role_in_body(
+            group.body_id or group.tag_hex, actor)
+        # A deputy must not add their own user_id to a room in their
+        # body: that would hand them the bundle and the room history
+        # (incl. the previous epoch) they were never a member of.
+        # Head/admin self-add stays allowed.
+        if (not is_admin and actor_role == "deputy" and user_id
+                and user_id == actor):
+            raise Unauthorized
+        if user_id and self.access.account_conflict(
+                user_id, username=username, email=email):
+            raise HomeAssistantError(
+                "that username or email is already registered")
         if any(not m.revoked for m in group.members.values()):
             await self.async_rotate_group(group)  # new key sees no past
         member = group.add_member(name, node_id, user_id, role=role)
         if user_id and (email or username):
-            self.access.upsert_account(user_id, username=username,
-                                       email=email, display_name=name)
+            # A head/deputy entry is NOT recovery-trusted: username
+            # verifies only if it matches the target's actual HA
+            # login, email only if an admin set it (else pending
+            # token proof).  Otherwise a head could plant a verified
+            # email they control on a victim and receive the
+            # victim's recovery token.
+            target_ha_username = await self.async_ha_username(user_id)
+            username_verified, email_verified = (
+                access_mod.add_member_contact_verification(
+                    is_admin=is_admin, username=username, email=email,
+                    target_ha_username=target_ha_username))
+            if self.access.account_conflict(
+                    user_id, username=username, email=email):
+                raise HomeAssistantError(
+                    "that username or email is already registered")
+            self.access.upsert_account(
+                user_id, username=username, email=email,
+                display_name=name, username_verified=username_verified,
+                email_verified=email_verified)
         await self.async_save_state()
         return member
+
+    async def async_provision_bundle(self, actor: str, is_admin: bool,
+                                     group: Group, member_id: int,
+                                     reissue: bool = False,
+                                     source: str = "") -> dict:
+        """Shown-once bundle disclosure, least privilege.
+
+        Admin/head may show any member's bundle once; a repeat needs
+        explicit reissue=True and is audited as a reissue.  A deputy
+        (or any member) may claim only their OWN bundle, once, and
+        cannot reissue.  Nobody gets another member's secret by
+        asking twice.
+        """
+        member = group.members.get(member_id)
+        if member is None or member.revoked:
+            raise HomeAssistantError("unknown member_id")
+        own = bool(actor) and member.user_id == actor
+        manager_role = is_admin or self.role_in_body(
+            group.body_id or group.tag_hex, actor) == "head"
+        if not manager_role and not own:
+            raise Unauthorized
+        if reissue and not manager_role:
+            raise Unauthorized
+        bundle = group.claim_bundle(member, actor, reissue=reissue)
+        if bundle is None:
+            raise HomeAssistantError(
+                "bundle already shown; a head or admin must reissue it")
+        self.audit(actor, "provisioning_reissued" if reissue
+                   else "provisioning_shown",
+                   target=str(member.member_id),
+                   body_id=group.body_id or group.tag_hex, source=source)
+        await self.async_save_state()
+        return {"provisioning_bundle": bundle}
 
     async def async_create_room(self, actor: str, is_admin: bool,
                                 base: Group, name: str) -> Group:
@@ -253,11 +344,18 @@ class LockedGroupsManager:
         member = group.members.get(member_id)
         if member is None:
             raise HomeAssistantError("unknown member_id")
-        if member.role == "head" and not is_admin:
-            heads = [m for m in group.members.values()
-                     if m.role == "head" and not m.revoked]
-            if len(heads) <= 1:
-                raise HomeAssistantError("cannot remove the last head")
+        if not is_admin:
+            actor_role = self.role_in_body(
+                group.body_id or group.tag_hex, actor)
+            # Deputy removes workers only: never a head, never another
+            # deputy.  Head removes anyone but the last head.
+            if actor_role == "deputy" and member.role != "worker":
+                raise Unauthorized
+            if member.role == "head":
+                heads = [m for m in group.members.values()
+                         if m.role == "head" and not m.revoked]
+                if len(heads) <= 1:
+                    raise HomeAssistantError("cannot remove the last head")
         member.revoked = True
         await self.async_save_state()
         sent = await self.async_rotate_group(group)
@@ -342,14 +440,11 @@ class LockedGroupsManager:
                                     new_password: str) -> tuple[bool, str]:
         provider = self._ha_auth_provider()
         data = getattr(provider, "data", None)
-        account = self.access.accounts.get(user_id)
-        username = account.username if account else ""
-        if not username:
-            # Fall back to the credential username HA holds.
-            user = await self.hass.auth.async_get_user(user_id)
-            for cred in getattr(user, "credentials", []) if user else []:
-                if cred.auth_provider_type == "homeassistant":
-                    username = str(cred.data.get("username", ""))
+        # The registry username must NEVER aim a password change:
+        # only the credential username HA itself holds for this
+        # exact user_id.  (A registry claim, verified or not, could
+        # name someone else's login.)
+        username = await self.async_ha_username(user_id)
         if provider is None or data is None or not username \
                 or not hasattr(data, "change_password"):
             return False, ("Home Assistant password API not available for "
@@ -374,6 +469,111 @@ class LockedGroupsManager:
         except Exception as err:
             return False, f"MFA disable failed: {type(err).__name__}"
 
+    async def async_ha_username(self, user_id: str) -> str:
+        """The actor's actual HA login username, or "" if unknown."""
+        try:
+            user = await self.hass.auth.async_get_user(user_id)
+        except Exception:
+            return ""
+        for cred in getattr(user, "credentials", []) if user else []:
+            if cred.auth_provider_type == "homeassistant":
+                return str(cred.data.get("username", ""))
+        return ""
+
+    async def async_set_my_contact(self, actor: str, data: dict,
+                                   source: str = "") -> dict:
+        async with self._contact_lock:
+            return await self._async_set_my_contact_locked(
+                actor, data, source)
+
+    async def _async_set_my_contact_locked(self, actor: str, data: dict,
+                                           source: str = "") -> dict:
+        """Self-service contact claim, verified before it routes.
+
+        Username must match the actor's HA login username when known
+        (then it is verified); with no known login username it is
+        stored unverified and is not findable.  Email is pending
+        until the emailed token is entered; pending email is never
+        used for private-chat lookup or recovery.  Display name is a
+        label only and routes nothing.
+        """
+        email = str(data.get("email", "")).strip()
+        username = str(data.get("username", "")).strip()
+        if email and not access_mod.valid_email(email):
+            raise HomeAssistantError("invalid email")
+        if username and not access_mod.valid_username(username):
+            raise HomeAssistantError("invalid username")
+        if self.access.account_conflict(actor, username=username,
+                                        email=email):
+            raise HomeAssistantError(
+                "that username or email is already registered")
+        ha_username = await self.async_ha_username(actor)
+        username_verified = False
+        if username:
+            if ha_username and access_mod.normalize_lookup(username) \
+                    != access_mod.normalize_lookup(ha_username):
+                raise HomeAssistantError(
+                    "username must match your Home Assistant login")
+            username_verified = bool(ha_username)
+        existing = self.access.accounts.get(actor)
+        already_verified = bool(
+            existing and existing.email_verified and email
+            and access_mod.normalize_lookup(existing.email)
+            == access_mod.normalize_lookup(email))
+        account = self.access.upsert_account(
+            actor, username=username,
+            email="" if already_verified else email,
+            display_name=str(data.get("display_name", "")),
+            username_verified=username_verified, email_verified=False)
+        result: dict[str, Any] = {"account": account.to_dict()}
+        if email and not already_verified:
+            if not self.limiter.allow(f"verify-email:{actor}", 3, 3600):
+                result["email_verification_sent"] = False
+                result["limit"] = "too many verification emails; wait"
+            else:
+                token = self.access.issue_email_verify_token(actor, email)
+                link = (f"{self.public_base_url}/api/{DOMAIN}/setup"
+                        if self.public_base_url else "the setup page")
+                sent = await self.async_send_email(
+                    email, "Verify your Locked Groups email",
+                    f"Enter this one-time token at {link} within one "
+                    f"hour to verify this email for private chat and "
+                    f"recovery: {token}. If you did not ask, ignore "
+                    f"this email.")
+                result["email_verification_sent"] = sent
+                if not sent:
+                    result["limit"] = ("verification email not sent: no "
+                                       "notify service configured")
+        self.audit(actor, "contact_updated", source=source)
+        await self.async_save_state()
+        return result
+
+    async def async_verify_email(self, actor: str, token: str,
+                                 source: str = "") -> dict:
+        async with self._contact_lock:
+            return await self._async_verify_email_locked(
+                actor, token, source)
+
+    async def _async_verify_email_locked(self, actor: str, token: str,
+                                         source: str = "") -> dict:
+        if not self.limiter.allow(f"verify-email-try:{actor}", 10, 3600):
+            raise HomeAssistantError("too many attempts; wait")
+        peeked = self.access.peek_token(token, "email_verify")
+        if peeked is None or peeked.user_id != actor:
+            self.audit(actor, "email_verify_failed", source=source)
+            await self.async_save_state()
+            raise HomeAssistantError("verification token invalid or expired")
+        user_id = self.access.verify_email_token(token)
+        if user_id is None:
+            self.audit(actor, "email_verify_failed", source=source)
+            await self.async_save_state()
+            raise HomeAssistantError("verification token invalid or expired")
+        self.audit(actor, "email_verified", source=source)
+        await self.async_save_state()
+        account = self.access.accounts.get(actor)
+        return {"verified": True,
+                "account": account.to_dict() if account else None}
+
     # -- self-service applications -------------------------------------------
 
     async def async_submit_application(self, fields: dict, source: str) -> str:
@@ -384,6 +584,15 @@ class LockedGroupsManager:
         if not org or not head_name or not access_mod.valid_email(email) \
                 or not access_mod.valid_username(username):
             # Same generic answer either way; nothing is confirmed.
+            return access_mod.GENERIC_APPLICATION
+        if not self.limiter.allow(
+                f"apply-email:{access_mod.normalize_lookup(email)}",
+                3, 86400):
+            return access_mod.GENERIC_APPLICATION
+        if self.access.application_blocked(head_email=email,
+                                           desired_username=username):
+            # Duplicate pending/verified username or email, or the
+            # pending cap: generic answer, nothing stored.
             return access_mod.GENERIC_APPLICATION
         app = self.access.add_application(
             org_name=org, head_name=head_name, head_email=email,
@@ -396,51 +605,111 @@ class LockedGroupsManager:
 
     async def async_decide_application(self, actor: str, is_admin: bool,
                                        app_id: str, approve: bool,
-                                       source: str = "") -> dict:
+                                       source: str = "",
+                                       head_user_id: str = "") -> dict:
+        async with self._contact_lock:
+            return await self._async_decide_application_locked(
+                actor, is_admin, app_id, approve, source,
+                head_user_id=head_user_id)
+
+    async def _async_decide_application_locked(
+            self, actor: str, is_admin: bool, app_id: str,
+            approve: bool, source: str = "",
+            head_user_id: str = "") -> dict:
+        # Main admin only: approval is the admin-trusted contact
+        # path, so the actor must actually be an admin.
         if not is_admin:
             raise Unauthorized
         self.access.expire_applications()
         app = self.access.applications.get(app_id)
         if app is None or app.status != "pending":
             raise HomeAssistantError("application not pending")
-        app.decided_by, app.decided_at = actor, int(time.time())
         if not approve:
+            app.decided_by, app.decided_at = actor, int(time.time())
             app.status = "rejected"
             self.audit(actor, "application_rejected", target=app.id,
                        source=source)
             await self.async_save_state()
             return {"status": "rejected"}
-        room_name = app.room_name or app.org_name
-        group = await self.async_create_group(room_name)
+        # Conflict first: never create a group/login that then cannot
+        # be linked because the username/email is already verified
+        # to someone else (unless it is the supplied head login).
+        holders = [self.access.find_account(app.desired_username),
+                   self.access.find_account(app.head_email)]
+        if any(h is not None and h.user_id != head_user_id
+               for h in holders):
+            return {"status": "pending",
+                    "limit": "desired username or head email already "
+                             "registered to another account"}
+        # Login before group: if login creation is unavailable/fails
+        # and the admin did not supply an existing head login id, the
+        # application stays pending and NO orphan group is created.
+        user_id = head_user_id or None
+        temp_password = None
+        limit = ""
+        if user_id:
+            user = await self.hass.auth.async_get_user(user_id)
+            if user is None:
+                return {"status": "pending",
+                        "limit": "supplied head user id not found"}
+        else:
+            user_id, temp_password, limit = await self.async_ha_create_login(
+                app.desired_username, app.head_name)
+            if not user_id:
+                self.audit(actor, "application_approval_blocked",
+                           target=app.id, source=source,
+                           detail="login_unavailable")
+                await self.async_save_state()
+                return {"status": "pending",
+                        "limit": limit or "login creation failed; create "
+                                 "the login in Settings > People and "
+                                 "approve again with its user id"}
+        group = await self.async_create_group(app.room_name or app.org_name)
         group.body_name = app.org_name
-        user_id, temp_password, limit = await self.async_ha_create_login(
-            app.desired_username, app.head_name)
         member = group.add_member(app.head_name, user_id=user_id, role="head")
+        app.decided_by, app.decided_at = actor, int(time.time())
         app.status, app.group_tag = "approved", group.tag_hex
+        # Approved application is admin-trusted for the email (the
+        # main admin checked the application), but the username
+        # still verifies only if it matches that login's actual HA
+        # username -- a supplied existing head login may differ.
+        ha_username = await self.async_ha_username(user_id)
+        username_verified, email_verified = (
+            access_mod.add_member_contact_verification(
+                is_admin=True, username=app.desired_username,
+                email=app.head_email, target_ha_username=ha_username))
+        if temp_password and not ha_username:
+            # Login was just created with exactly this username.
+            username_verified = True
+        self.access.upsert_account(
+            user_id, username=app.desired_username, email=app.head_email,
+            display_name=app.head_name,
+            username_verified=username_verified,
+            email_verified=email_verified)
+        bundle = group.claim_bundle(member, actor)
+        # Persist shown-once before any await that could be cut by a
+        # restart (the email send below).
+        await self.async_save_state()
         result: dict[str, Any] = {
             "status": "approved", "group_tag": group.tag_hex,
             "body_id": group.body_id, "head_member_id": member.member_id,
             "head_user_id": user_id,
             # Shown once to the approving admin, for the head only.
-            "provisioning_bundle": group.provisioning_bundle(member),
+            "provisioning_bundle": bundle,
         }
-        if user_id:
-            self.access.upsert_account(user_id, username=app.desired_username,
-                                       email=app.head_email,
-                                       display_name=app.head_name)
-            token = self.access.issue_reset_token(user_id)
-            link = (f"{self.public_base_url}/api/{DOMAIN}/setup"
-                    if self.public_base_url else "the setup page")
-            emailed = await self.async_send_email(
-                app.head_email, "Your Locked Groups login",
-                f"Your group was approved. Username: "
-                f"{app.desired_username}. Set your password with this "
-                f"one-time token at {link} within one hour: {token}")
-            result["set_password_email_sent"] = emailed
-            if not emailed:
-                # No email path: hand the temporary password to the
-                # approving admin once, for the head only.
-                result["temporary_password"] = temp_password
+        token = self.access.issue_reset_token(user_id)
+        link = (f"{self.public_base_url}/api/{DOMAIN}/setup"
+                if self.public_base_url else "the setup page")
+        emailed = await self.async_send_email(
+            app.head_email, "Your Locked Groups login",
+            f"Your group was approved. Username: "
+            f"{app.desired_username}. Set your password with this "
+            f"one-time token at {link} within one hour: {token}")
+        result["set_password_email_sent"] = emailed
+        if not emailed and temp_password:
+            # No email path: hand the temporary password to the
+            # approving admin once, for the head only.
+            result["temporary_password"] = temp_password
         if limit:
             result["limit"] = limit
         self.audit(actor, "application_approved", target=app.id,
@@ -453,7 +722,7 @@ class LockedGroupsManager:
     async def async_request_password_reset(self, identifier: str,
                                            source: str) -> str:
         account = self.access.find_account(identifier)
-        if account and account.email:
+        if account and account.email and account.email_verified:
             token = self.access.issue_reset_token(account.user_id)
             link = (f"{self.public_base_url}/api/{DOMAIN}/setup"
                     if self.public_base_url else "the setup page")
@@ -471,12 +740,17 @@ class LockedGroupsManager:
                                    source: str) -> dict:
         if len(new_password or "") < 10:
             raise HomeAssistantError("password must be at least 10 characters")
-        user_id = self.access.consume_reset_token(token)
-        if user_id is None:
+        peeked = self.access.peek_token(token, "password")
+        if peeked is None:
             self.audit("unknown", "password_reset_failed", source=source)
             await self.async_save_state()
             raise HomeAssistantError("reset token invalid or expired")
+        user_id = peeked.user_id
         ok, limit = await self.async_ha_set_password(user_id, new_password)
+        if ok:
+            # Consume only after the password actually changed; a
+            # failed HA call leaves the token usable until expiry.
+            self.access.consume_token(token, "password")
         self.audit(user_id, "password_reset_done" if ok
                    else "password_reset_blocked", source=source,
                    detail="" if ok else "ha_api_limit")
@@ -486,7 +760,8 @@ class LockedGroupsManager:
     async def async_request_username(self, identifier: str,
                                      source: str) -> str:
         account = self.access.find_account(identifier)
-        if account and account.email and account.username:
+        if (account and account.email and account.email_verified
+                and account.username and account.username_verified):
             await self.async_send_email(
                 account.email, "Your Locked Groups username",
                 f"Your username is: {account.username}")
@@ -499,13 +774,26 @@ class LockedGroupsManager:
                               user_id: str, stage: str,
                               request_id: str = "",
                               source: str = "") -> dict:
-        """stage: request | head_confirm | admin_approve."""
+        """stage: request | head_confirm | admin_approve.
+
+        Two-person rule: the head confirmer and the admin approver
+        must be different people, and neither may be the requester.
+        One pending request per user; pending requests expire.
+        """
+        self.access.expire_mfa_requests()
         if stage == "request":
             if actor != user_id and not is_admin:
                 raise Unauthorized
+            existing = self.access.pending_mfa_for(user_id)
+            if existing is not None:
+                return {"request_id": existing.id,
+                        "status": existing.status}
+            pending = sum(1 for r in self.access.mfa_requests.values()
+                          if r.status == "pending")
+            if pending >= access_mod.MFA_PENDING_MAX:
+                raise HomeAssistantError("too many pending MFA requests")
             req = access_mod.MfaResetRequest(
                 id=__import__("uuid").uuid4().hex, user_id=user_id)
-            # Body = first body where the user is a member, for the head.
             for group in self.groups_for_user(user_id):
                 req.body_id = group.body_id or group.tag_hex
                 break
@@ -517,15 +805,25 @@ class LockedGroupsManager:
         req = self.access.mfa_requests.get(request_id)
         if req is None or req.status != "pending":
             raise HomeAssistantError("MFA request not pending")
+        if actor == req.user_id:
+            raise Unauthorized
         if stage == "head_confirm":
             role = self.role_in_body(req.body_id, actor)
             if not is_admin and role != "head":
+                raise Unauthorized
+            if req.head_confirmed_by and req.head_confirmed_by != actor:
+                raise HomeAssistantError("already head-confirmed")
+            if req.admin_approved_by == actor:
                 raise Unauthorized
             req.head_confirmed_by = actor
             self.audit(actor, "mfa_reset_head_confirmed", target=req.user_id,
                        body_id=req.body_id, source=source)
         elif stage == "admin_approve":
             if not is_admin:
+                raise Unauthorized
+            if req.admin_approved_by and req.admin_approved_by != actor:
+                raise HomeAssistantError("already admin-approved")
+            if req.head_confirmed_by == actor:
                 raise Unauthorized
             req.admin_approved_by = actor
             self.audit(actor, "mfa_reset_admin_approved", target=req.user_id,
@@ -544,17 +842,54 @@ class LockedGroupsManager:
         await self.async_save_state()
         return result
 
+    async def async_reset_worker_password(self, actor: str, is_admin: bool,
+                                          group: Group, member_id: int,
+                                          source: str = "") -> dict:
+        """Head (or admin) starts a worker password reset.  The one-time
+        token is emailed to the worker's contact on file; it is never
+        shown to the head, and MFA is untouched."""
+        self._require(actor, is_admin, "reset_worker_password", group)
+        member = group.members.get(member_id)
+        if member is None or member.revoked:
+            raise HomeAssistantError("unknown member_id")
+        if member.role != "worker" and not is_admin:
+            raise Unauthorized
+        account = (self.access.accounts.get(member.user_id)
+                   if member.user_id else None)
+        if account is None or not account.email \
+                or not account.email_verified:
+            return {"reset_email_sent": False,
+                    "limit": "no verified email on file for this member; "
+                             "an admin must reset it in Settings > People"}
+        token = self.access.issue_reset_token(account.user_id)
+        link = (f"{self.public_base_url}/api/{DOMAIN}/setup"
+                if self.public_base_url else "the setup page")
+        emailed = await self.async_send_email(
+            account.email, "Locked Groups password reset",
+            f"Use this one-time token at {link} within one hour to set "
+            f"a new password: {token}. If you did not ask, ignore this "
+            f"email.")
+        self.audit(actor, "worker_password_reset_requested",
+                   target=str(member_id),
+                   body_id=group.body_id or group.tag_hex, source=source,
+                   detail="emailed" if emailed else "email_failed")
+        await self.async_save_state()
+        return {"reset_email_sent": emailed,
+                "limit": "" if emailed else
+                         "email not sent: no notify service configured"}
+
     # -- public private chat ---------------------------------------------------
 
     async def async_private_request(self, actor: str, lookup: str,
                                     source: str = "") -> dict:
+        # Limit first, generic answer either way: never confirm the
+        # account exists, including through a rate-limit error.
+        if not self.limiter.allow(f"privreq:{actor}", 10, 3600):
+            raise HomeAssistantError("too many private chat requests")
         account = self.access.find_account(lookup)
-        # Generic either way: never confirm the account exists.
         generic = {"status": "request_sent_if_account_exists"}
         if account is None:
             return generic
-        if not self.limiter.allow(f"privreq:{actor}", 10, 3600):
-            raise HomeAssistantError("too many private chat requests")
         req = self.access.add_private_request(actor, account.user_id)
         if req is not None:
             self.audit(actor, "private_chat_requested",
@@ -587,11 +922,16 @@ class LockedGroupsManager:
         mine = group.add_member(names[req.to_user_id], user_id=req.to_user_id)
         group.add_member(names[req.from_user_id], user_id=req.from_user_id)
         req.group_tag = group.tag_hex
+        bundle = group.claim_bundle(mine, actor)
         self.audit(actor, "private_chat_accepted", target=req.from_user_id,
                    body_id=group.body_id, source=source)
+        self.audit(actor, "provisioning_shown",
+                   target=str(mine.member_id), body_id=group.body_id,
+                   source=source)
+        # Save AFTER the claim so shown-once survives a restart.
         await self.async_save_state()
         return {"status": "accepted", "group_tag": group.tag_hex,
-                "provisioning_bundle": group.provisioning_bundle(mine)}
+                "provisioning_bundle": bundle}
 
     async def async_private_claim_bundle(self, actor: str,
                                          group_tag: str) -> dict:
@@ -599,16 +939,34 @@ class LockedGroupsManager:
         member = self.member_for_user(group, actor)
         if member is None:
             raise Unauthorized
+        bundle = group.claim_bundle(member, actor)
+        if bundle is None:
+            raise HomeAssistantError(
+                "bundle already shown; a head or admin must reissue it")
         self.audit(actor, "provisioning_claimed", target=group_tag,
                    body_id=group.body_id or group.tag_hex)
         await self.async_save_state()
-        return group.provisioning_bundle(member)
+        return bundle
 
     async def async_block_user(self, actor: str, lookup: str,
                                source: str = "") -> dict:
+        if not self.limiter.allow(f"block:{actor}", 20, 3600):
+            raise HomeAssistantError("too many block actions; wait")
         account = self.access.find_account(lookup)
         if account is not None and account.user_id != actor:
             self.access.block(actor, account.user_id)
+            # Blocking also ends any private chat between the pair:
+            # revoke both members and rotate, same as end_private.
+            for group in list(self.groups.values()):
+                if group.kind != "private" or group.ended:
+                    continue
+                users = {m.user_id for m in group.members.values()
+                         if not m.revoked}
+                if users == {actor, account.user_id}:
+                    for member in group.members.values():
+                        member.revoked = True
+                    group.ended = True
+                    await self.async_rotate_group(group)
             self.audit(actor, "user_blocked", target=account.user_id,
                        source=source)
             await self.async_save_state()
@@ -624,6 +982,9 @@ class LockedGroupsManager:
         for member in group.members.values():
             member.revoked = True
         group.ended = True
+        for req in self.access.private_requests.values():
+            if req.group_tag == group_tag and req.status == "accepted":
+                req.status = "ended"
         await self.async_save_state()
         await self.async_rotate_group(group)
         self.audit(actor, "private_chat_ended", target=group_tag,
@@ -635,10 +996,19 @@ class LockedGroupsManager:
 
     def me_payload(self, user_id: str | None, is_admin: bool) -> dict:
         groups = []
-        visible = self.groups.values() if is_admin else \
-            self.groups_for_user(user_id)
+        if is_admin:
+            visible = list(self.groups.values())
+        else:
+            # Members see their chats; heads/deputies also see every
+            # room in their body so they can run it, member or not.
+            managed = self.bodies_with_role(user_id, ("head", "deputy"))
+            visible = [g for g in self.groups.values()
+                       if self.member_for_user(g, user_id) is not None
+                       or (g.body_id or g.tag_hex) in managed]
         for group in visible:
             member = self.member_for_user(group, user_id)
+            body_role = self.role_in_body(
+                group.body_id or group.tag_hex, user_id)
             groups.append({
                 "group_tag": group.tag_hex, "name": group.name,
                 "body_id": group.body_id or group.tag_hex,
@@ -646,11 +1016,11 @@ class LockedGroupsManager:
                 "kind": group.kind, "epoch": group.epoch,
                 "ended": group.ended,
                 "my_role": "admin" if is_admin else
-                           (member.role if member else None),
+                           (body_role or (member.role if member else None)),
                 "member_id": member.member_id if member else None,
                 "members": group.public_dict()["members"]
-                           if (is_admin or (member and member.role
-                                            in ("head", "deputy"))) else [],
+                           if (is_admin or body_role
+                               in ("head", "deputy")) else [],
             })
         account = self.access.accounts.get(user_id or "")
         return {"is_admin": is_admin, "groups": groups,
@@ -695,7 +1065,8 @@ class LockedGroupsManager:
         )
 
     async def async_send_group_text(
-        self, group: Group, text: str, sender_member_id: int = 0
+        self, group: Group, text: str, sender_member_id: int = 0,
+        store_history: bool = True,
     ) -> None:
         envelope = protocol.seal_downlink(
             group_key=group.group_key, group_tag=group.tag, epoch=group.epoch,
@@ -705,9 +1076,11 @@ class LockedGroupsManager:
         )
         await self.async_save_state()
         await self._async_send_mesh_text(envelope, self.transport_channel)
-        await self._async_store_group_record(
-            group, sender_member_id=sender_member_id, text=text, direction="out"
-        )
+        if store_history:
+            await self._async_store_group_record(
+                group, sender_member_id=sender_member_id, text=text,
+                direction="out",
+            )
 
     async def async_send_plain(self, channel_kind: str, text: str) -> None:
         channel = (
@@ -853,28 +1226,40 @@ class LockedGroupsManager:
             await self._async_append_history(kind, record)
             self._fire_message_event(kind, None, None, packet_id)
             if channel in self.fallback_channels:
-                await self._async_rebroadcast_fallback(kind, text, data)
+                await self._async_rebroadcast_fallback(
+                    kind, text, data, bool(record.get("verified")))
 
     async def _async_rebroadcast_fallback(
-        self, kind: str, text: str, data: dict[str, Any]
+        self, kind: str, text: str, data: dict[str, Any],
+        verified: bool = False,
     ) -> None:
-        """Put a fallback-channel message onto the real public channel."""
+        """Put a fallback-channel message onto the real public channel.
+
+        An unverified emergency-labelled message is rebroadcast only
+        as an unverified claim on the public channel, never as a
+        trusted EMERGENCY: warning (see models.fallback_rebroadcast).
+        """
         now = time.monotonic()
         last = self._fallback_rebroadcast_at.get(data.get("from"), 0.0)
         if now - last < 10.0:
             return  # one rebroadcast per node per 10s; no amplification
         self._fallback_rebroadcast_at[data.get("from")] = now
-        name = str(
-            data.get("from_long_name") or data.get("from_short_name")
-            or data.get("from_id") or "public"
-        )
-        name = "".join(c for c in name if c.isprintable())[:32] or "public"
-        prefix = EMERGENCY_PREFIX if kind == "emergency" else ""
-        wire = f"{prefix}{name}: {text}"
+        if verified and isinstance(data.get("from"), int):
+            # Bind a verified warning to the authorized node number
+            # that was actually checked, never to the claimed name
+            # in the event data (names are spoofable).
+            name = f"authorized node {data['from']}"
+        else:
+            name = str(
+                data.get("from_long_name") or data.get("from_short_name")
+                or data.get("from_id") or "public"
+            )
+        channel_kind, wire = fallback_rebroadcast(kind, text, name, verified)
         while len(wire.encode("utf-8")) > protocol.MAX_TEXT_BYTES:
             wire = wire[:-1]
         channel = (
-            self.emergency_channel if kind == "emergency" else self.public_channel
+            self.emergency_channel if channel_kind == "emergency"
+            else self.public_channel
         )
         self.counters["fallback_rebroadcasts"] += 1
         await self._async_send_mesh_text(wire, channel)
@@ -935,7 +1320,11 @@ class LockedGroupsManager:
         self._fire_message_event("group", group.tag_hex, member.member_id, packet_id)
         # Relay back out locked to the group.  This downlink is the copy
         # group members read, with Home Assistant's verified sender id.
-        await self.async_send_group_text(group, text, sender_member_id=member.member_id)
+        # History already stored once as the incoming record above;
+        # storing the relay too would show every mesh message twice.
+        await self.async_send_group_text(
+            group, text, sender_member_id=member.member_id,
+            store_history=False)
 
     def _fire_message_event(
         self, kind: str, group_tag: str | None, member_id: int | None,
@@ -963,6 +1352,9 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
     async def create_group_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
         group = await manager.async_create_group(call.data["name"])
+        manager.audit(call.context.user_id or "system", "create_group",
+                      target=group.tag_hex, body_id=group.body_id)
+        await manager.async_save_state()
         return {"group_tag": group.tag_hex, "name": group.name, "epoch": group.epoch}
 
     async def add_member_service(call: ServiceCall) -> dict[str, Any]:
@@ -973,14 +1365,21 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
             user_id=call.data.get("user_id"),
             role=call.data.get("role", "worker"),
             email=call.data.get("email", ""),
-            username=call.data.get("username", ""))
+            username=call.data.get("username", ""),
+            actor=call.context.user_id or "system", is_admin=True)
+        # The bundle contains secrets.  Shown once, to the admin who
+        # asked, for handing to that member in person / by QR.
+        bundle = group.claim_bundle(
+            member, call.context.user_id or "system")
         manager.audit(call.context.user_id or "system", "add_member",
                       target=str(member.member_id),
                       body_id=group.body_id or group.tag_hex)
+        manager.audit(call.context.user_id or "system",
+                      "provisioning_shown", target=str(member.member_id),
+                      body_id=group.body_id or group.tag_hex)
+        # Save AFTER the claim so shown-once survives a restart.
         await manager.async_save_state()
-        # The bundle contains secrets.  It is returned once, to the admin
-        # who asked, for handing to that member in person / by QR.
-        return group.provisioning_bundle(member)
+        return bundle
 
     async def revoke_member_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
@@ -989,6 +1388,9 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
         if member is None:
             raise HomeAssistantError("unknown member_id")
         member.revoked = True
+        manager.audit(call.context.user_id or "system", "revoke_member",
+                      target=str(member.member_id),
+                      body_id=group.body_id or group.tag_hex)
         await manager.async_save_state()
         rotated = 0
         if call.data.get("rotate_key", True):
@@ -1000,6 +1402,10 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
         await _async_require_admin(hass, call)
         group = manager.group_by_tag_hex(call.data["group_tag"])
         sent = await manager.async_rotate_group(group)
+        manager.audit(call.context.user_id or "system", "rotate",
+                      target=group.tag_hex,
+                      body_id=group.body_id or group.tag_hex)
+        await manager.async_save_state()
         return {"epoch": group.epoch, "key_updates_sent": sent}
 
     async def send_group_service(call: ServiceCall) -> None:

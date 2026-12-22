@@ -63,7 +63,9 @@ Nothing on this page works without the server checking your login.</small></p>
 <script>
 const API='/api/meshtastic_locked_groups';
 let formToken='';
-fetch(API+'/form_token').then(r=>r.json()).then(d=>formToken=d.token||'');
+function refreshFormToken(){fetch(API+'/form_token').then(r=>r.json())
+  .then(d=>formToken=d.token||'')}
+refreshFormToken();
 function token(){try{return JSON.parse(localStorage.getItem('hassTokens')).access_token}catch(e){return ''}}
 async function post(path,body,auth){
   const h={'Content-Type':'application/json'};
@@ -71,16 +73,20 @@ async function post(path,body,auth){
   const r=await fetch(API+path,{method:'POST',headers:h,body:JSON.stringify(body)});
   return r.json().catch(()=>({error:'bad response'}));
 }
+function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,
+  c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function show(id,data){document.getElementById(id).textContent=
   typeof data==='string'?data:JSON.stringify(data,null,2)}
 async function apply(){
   show('applyOut',await post('/apply',{org_name:org.value,head_name:headName.value,
    head_email:headEmail.value,desired_username:username.value,room_name:room.value,
    proof:proof.value,website:website.value,form_token:formToken}));
+  refreshFormToken();
 }
 async function recover(kind){
   show('recoverOut',await post('/recover',{kind:kind,identifier:recoverId.value,
    website:website.value,form_token:formToken}));
+  refreshFormToken();
 }
 async function resetPassword(){
   show('recoverOut',await post('/reset_password',
@@ -97,20 +103,40 @@ async function loadMe(scroll=true){
   document.getElementById('workBox').hidden=false;
   let h='';
   (me.groups||[]).forEach(g=>{
-    h+='<p><b>'+g.name+'</b> ('+g.kind+', epoch '+g.epoch+', you: '+g.my_role+')</p>';
+    h+='<p><b>'+esc(g.name)+'</b> ('+esc(g.kind)+', epoch '+g.epoch+', you: '+esc(g.my_role)+')</p>';
+    (g.members||[]).forEach(m=>{h+='<small>#'+m.member_id+' '+esc(m.name)+
+      ' ('+esc(m.role)+(m.revoked?', revoked':'')+')</small><br>'});
     if(g.my_role==='head'||g.my_role==='deputy'||me.is_admin){
       h+='<button onclick="act(\\'rotate\\',{group_tag:\\''+g.group_tag+'\\'})">Rotate lock</button>';
       h+='<button onclick="addMember(\\''+g.group_tag+'\\')">Add member</button>';
+      h+='<button onclick="memberAction(\\''+g.group_tag+'\\',\\''+(me.is_admin?'admin':g.my_role)+'\\')">Member action</button>';
+      h+='<button onclick="renameGroup(\\''+g.group_tag+'\\')">Rename</button>';
+      h+='<button onclick="act(\\'audit\\',{body_id:\\''+g.body_id+'\\'})">Body audit log</button>';
+    }
+    if(g.my_role==='head'||me.is_admin){
       h+='<button onclick="createRoom(\\''+g.group_tag+'\\')">Create room in this body</button>';
+      h+='<button onclick="deleteRoom(\\''+g.group_tag+'\\')">Delete room</button>';
+    }
+    if(g.kind==='private'){
+      h+='<button onclick="act(\\'private_claim\\',{group_tag:\\''+g.group_tag+'\\'})">Get my private chat bundle</button>';
+      h+='<button onclick="endPrivate(\\''+g.group_tag+'\\')">End private chat</button>';
     }
   });
   if(me.is_admin){
+    h+='<button onclick="createGroup()">Create group / body</button>';
     h+='<button onclick="act(\\'applications\\')">Pending applications</button>';
+    h+='<button onclick="decideApp()">Approve / reject application</button>';
     h+='<button onclick="act(\\'diagnostics\\')">Diagnostics</button>';
     h+='<button onclick="act(\\'audit\\')">Audit log</button>';
   }
+  h+='<button onclick="setContact()">Set my username / email (username must match HA login; email needs verification)</button>';
+  h+='<button onclick="verifyEmail()">Enter email verification token</button>';
   h+='<button onclick="act(\\'private_requests\\')">Private chat requests</button>';
   h+='<button onclick="privateReq()">Request private chat</button>';
+  h+='<button onclick="privateRespond()">Accept / decline private request</button>';
+  h+='<button onclick="blockUser()">Block user</button>';
+  h+='<button onclick="act(\\'mfa_requests\\')">MFA reset requests</button>';
+  h+='<button onclick="mfaAction()">MFA reset: request / head confirm / admin approve</button>';
   document.getElementById('actions').innerHTML=h;
 }
 function addMember(tag){const n=prompt('Member name');if(!n)return;
@@ -121,5 +147,48 @@ function createRoom(tag){const n=prompt('Room name');if(n)
   act('create_room',{group_tag:tag,name:n});}
 function privateReq(){const n=prompt('Username or email');if(n)
   act('private_request',{lookup:n});}
+function createGroup(){const n=prompt('Group / body name');if(n)
+  act('create_group',{name:n});}
+function decideApp(){const id=prompt('Application id (from Pending applications)');
+  if(!id)return;const a=confirm('Approve this application? Cancel = reject');
+  const u=a?(prompt('Existing head HA user id (blank = create login)')||''):'';
+  act('decide_application',{application_id:id,approve:a,head_user_id:u});}
+function setContact(){const u=prompt('Username (must match your HA login)');if(u===null)return;
+  const e=prompt('Email (a verification token will be emailed)');if(e===null)return;
+  const d=prompt('Display name')||'';
+  act('set_my_contact',{username:u,email:e,display_name:d});}
+function verifyEmail(){const t=prompt('Verification token from email');if(t)
+  act('verify_email',{token:t});}
+function privateRespond(){const id=prompt('Request id (from Private chat requests)');
+  if(!id)return;const a=confirm('Accept? Cancel = decline');
+  act('private_respond',{request_id:id,accept:a});}
+function blockUser(){const n=prompt('Username or email to block');if(n)
+  act('block',{lookup:n});}
+function endPrivate(tag){if(confirm('End this private chat for both sides?'))
+  act('end_private',{group_tag:tag});}
+function renameGroup(tag){const n=prompt('New name');if(n)
+  act('rename',{group_tag:tag,name:n});}
+function deleteRoom(tag){if(confirm('Delete this room? Members are revoked.'))
+  act('delete_room',{group_tag:tag});}
+function memberAction(tag,role){const id=prompt('Member id number');if(!id)return;
+  // Offer only what the server allows this role: deputies remove
+  // workers and claim their own bundle; role/reset/reissue are
+  // head/admin only, so deputies are not offered dead buttons.
+  const opts=(role==='deputy')?'remove (workers only), bundle (your own only)'
+    :'remove, role, bundle, or reset';
+  const a=prompt('Type: '+opts);if(!a)return;
+  if(a==='remove')act('remove_member',{group_tag:tag,member_id:Number(id)});
+  else if(a==='bundle'){
+    const re=(role!=='deputy')&&confirm('Reissue if already shown? Cancel = first show only');
+    act('provision',{group_tag:tag,member_id:Number(id),reissue:re});}
+  else if(a==='reset'&&role!=='deputy')act('reset_worker_password',{group_tag:tag,member_id:Number(id)});
+  else if(a==='role'&&role!=='deputy'){const r=prompt('Role: head, deputy, or worker');
+    if(r)act('set_role',{group_tag:tag,member_id:Number(id),role:r});}
+  else alert('Unknown or not allowed for your role');}
+function mfaAction(){const stage=prompt('Type: request, head_confirm, or admin_approve');
+  if(!stage)return;
+  if(stage==='request')act('mfa_reset',{stage:'request'});
+  else{const id=prompt('MFA request id (from MFA reset requests)');
+    if(id)act('mfa_reset',{stage:stage,request_id:id});}}
 </script></body></html>
 """

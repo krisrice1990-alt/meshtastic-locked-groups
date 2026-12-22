@@ -16,7 +16,10 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   channel set to a common public channel name on the default key
   (`public`, `Public`, `Meshtastic`, `general`, and local names), so a
   member of the public on the wrong channel by mistake is still caught. The integration files their message into Public
-  chat and rebroadcasts it onto the real public channel. A locked
+  chat and rebroadcasts it onto the real public channel — except an
+  unverified emergency-labelled message, which is rebroadcast only
+  as an "UNVERIFIED emergency claim" on the public channel, never as
+  a trusted `EMERGENCY:` warning. A locked
   message sent on the wrong channel is also still picked up, because
   its own keys prove it. What no integration can catch: a different
   modem preset or frequency, or a channel key the gateway does not
@@ -55,14 +58,24 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   and websocket commands. The `meshtastic_locked_groups_message` event
   carries ids only, never message text.
 
-## Roles, setup page, applications, recovery, private chat (v0.3.1)
+## Roles, setup page, applications, recovery, private chat (v0.3.2)
 
 - **Roles:** Home Assistant admins are over everything. Each body
   (club/department) has heads who run only their own body: create
   rooms, add/remove members, rotate locks, rename, hand out a
-  member's provisioning bundle (shown once to the requesting head),
-  confirm MFA resets. Deputies help run the body but cannot appoint
-  roles, create/delete rooms, or confirm MFA resets. Workers only
+  member's provisioning bundle, confirm MFA resets, start a worker
+  password reset. A bundle is shown **once**; showing it again needs
+  an explicit head/admin reissue and is audit-logged as a reissue.
+  Members from before shown-once tracking get one first show after
+  upgrading, then the same rule. Deputies help run the body but are
+  least-privilege: rename, add members, remove **workers only**
+  (never a head or another deputy), rotate, view the body audit.
+  A deputy never sees another member's bundle (their own once, like
+  any member), cannot appoint roles, create/delete rooms, confirm
+  MFA resets, or reset worker passwords. Heads and deputies see
+  every room in their body in setup listings, with member names,
+  member ids, user ids, and roles — that listing is not message
+  history; history still needs membership (or admin). Workers only
   chat. Every action is re-checked server-side; the page/app hold
   no authority.
 - **Setup page:** served by the integration at
@@ -71,39 +84,80 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   groups, pending applications, audit, and diagnostics (counts and
   health, never message content). Heads see only their body.
   Workers see their own account/chats and no setup controls.
-  Expose only the setup/action/form paths through the tunnel;
-  Home Assistant's own screens stay unreachable from outside.
+  Deployment, stated plain: the public forms (apply, recover,
+  reset) work through a tunnel that exposes only this integration's
+  paths. The management side of the setup page needs a Home
+  Assistant login token from the **same origin** the page was opened
+  on, so tunnel-only exposure cannot log a head in — Home
+  Assistant's own login screens are unreachable through that tunnel
+  by design. Heads/admins manage from the LAN, a VPN, or a full
+  Home Assistant origin; the public applies/recovers through the
+  tunnel. Do not expose the whole Home Assistant just to make the
+  setup page log in.
 - **Self-service application:** a body applies on the page (org,
   head, contact email, desired username, proof field for an
   official email or letter code). Rate-limited with an offline bot
   check (honeypot + signed time-trap; no external captcha).
   Pending applications are walled off: no group, no members, no
-  access. A main admin approves or rejects the whole setup; on
-  approval the group, head member, and head login linkage are
-  created and the head sets their password from a one-time emailed
-  token. Answers never confirm whether an account exists.
+  access. Duplicate desired usernames / head emails and spam caps
+  (pending total, per-email rate, single-use form token) are
+  refused at submit with the same generic answer. A main admin
+  approves or rejects the whole setup; approval creates/links the
+  head login **before** the group, so a login failure leaves the
+  application pending with no orphan group (the admin can create
+  the login in Settings > People and approve again with its user
+  id). The head sets their password from a one-time emailed token.
+  Answers never confirm whether an account exists.
+- **Contacts are verified before they route anything.** A username
+  a user sets for themselves must match their actual Home Assistant
+  login username; an email they set stays pending until they enter
+  the one-time token emailed to that address. Unverified contacts
+  are not findable for private chat and are never used for password
+  or username recovery. A contact a head/deputy enters when adding
+  a member is **not** trusted on their say-so: the username counts
+  verified only if it matches that member's actual Home Assistant
+  login, and the email stays pending until the member proves it
+  with the emailed token — so a head cannot plant an email they
+  control on someone else and receive their recovery token. Only
+  an admin-set email, or one from a main-admin-approved
+  application, counts as verified without the token. Password
+  changes always use the credential username Home Assistant holds
+  for that exact user, never a registry claim. Display names
+  are labels only and route nothing, so a copied display name
+  cannot receive anyone's requests or mail. Contacts stored before
+  verification existed load unverified and must re-verify before
+  lookup/recovery uses them.
 - **Recovery:** forgot password emails a single-use, one-hour,
-  hashed-at-rest reset token; forgot username is emailed only to
-  the contact on file, never shown on the page. Both answer
-  generically and are rate-limited. MFA never resets by email: it
-  needs head confirmation plus admin approval, all logged. Email
+  hashed-at-rest reset token to the verified email; the token is
+  consumed only after the password actually changes. Forgot
+  username is emailed only to the verified contact, never shown on
+  the page. Both answer generically and are rate-limited. MFA
+  never resets by email: it needs head confirmation plus admin
+  approval by **two different people, neither the requester**, one
+  pending request per user, expiring in 7 days, all logged. Email
   goes through a configured Home Assistant notify service
   (`notify_service` option, e.g. `notify.smtp`); no credentials
   are hardcoded. Without one, reset email cannot be sent and an
   approved head's temporary password is shown once to the
   approving admin instead.
 - **Public private chat:** two logged-in public users, found by
-  exact username/email (no directory, no existence confirmation),
+  exact **verified** username/email (no directory, no existence
+  confirmation),
   request/accept/decline/block, request limits and expiry. It is
   a locked group of two on the same MLG1 model and transport
   channel, history sealed apart. Either side can block or end it.
-  The `private_requests` list carries each request's direction
-  (incoming/outgoing) and the other party's display name/username
-  (never their email), and only to the two parties.
-- **Audit:** logins-relevant and administrative actions recorded
-  (account, action, time, source where available), never message
-  content or secrets, bounded to the newest 5000 entries. Admins
-  see all; heads/deputies see only their body.
+- **Audit:** this integration's administrative and account actions
+  are recorded (actor, action, target, body, time, source where
+  available) — group/member/role changes, bundle shows and
+  reissues, application decisions, contact updates and email
+  verification, password/MFA reset steps, private-chat
+  request/accept/decline/block/end, and the admin services that
+  change state. It does **not** record Home Assistant logins
+  themselves, message reads, or message sends; it is not a complete
+  record of everything that happens in Home Assistant. Entries
+  never carry message content or secrets and are bounded to the
+  newest 5000 (oldest dropped). Admins see all; heads/deputies see
+  only their body.
 
 ## Services (admin or automation only)
 
@@ -131,13 +185,22 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   history. History files are sealed per group so a history file alone
   is unreadable, but that does not protect against the Home Assistant
   host itself.
+- Sealed group history stays readable through **one** key rotation:
+  the current and previous epoch keys are kept. After a second
+  rotation, records sealed under older keys are unreadable and are
+  skipped. History size is also capped per group (history_size).
 - Group messages reach other members through Home Assistant. If Home
   Assistant or the gateway is down, locked group messages wait. Public
   and emergency plain channels still work radio to radio.
 - Emergency is listen-only for the public only as far as Home Assistant
   controls it: Home Assistant sends warnings only through the admin
   service and marks incoming emergency messages verified only from
-  authorized department node numbers. A plain Meshtastic channel cannot
+  an authorized department node number **with a valid packet
+  signature**, and a verified fallback rebroadcast is labelled by
+  the authorized node number that was checked, not by the claimed
+  node name. An unverified emergency-labelled message heard on a
+  fallback slot is rebroadcast only as an unverified claim on the
+  public channel, never as a trusted warning. A plain Meshtastic channel cannot
   stop someone who holds its key from transmitting on it. Making the
   public app itself reject unsigned warnings is a later step
   (see docs/ARCHITECTURE.md).
@@ -157,18 +220,62 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   auth provider when present and reports the exact limit when it is
   not, instead of faking success. If that API is unavailable, an
   admin creates/resets the login in Settings > People and links it.
-- A Home Assistant login can also open Home Assistant's own web
+  A Home Assistant login can also open Home Assistant's own web
   page. Heads/workers are non-admins and this integration creates
   no entities, but the clean setup is a dedicated node-network box
   with nothing personal on it, and only the setup paths exposed
-  through the tunnel.
+  through the tunnel (public forms only — see the setup-page
+  deployment note above; management login needs the LAN/VPN/full
+  Home Assistant origin).
+- `X-Forwarded-For` is ignored unless the `trust_proxy` option is
+  on. Turn it on only when a trusted proxy/tunnel is the sole path
+  in and sets that header; anyone who can reach Home Assistant
+  directly can spoof it, which would poison rate limits and audit
+  source addresses.
 - Not government-certified. This is strong everyday locking
   (ChaCha20-Poly1305, per-member credentials, replay rejection), not a
   certified system.
 
 ## Status
 
-v0.3.1. Offline tests pass (protocol + access control). Not yet proven on a live Home
+v0.3.2 (private repo, on top of the v0.3.1 private_requests fix).
+Completeness audit of v0.3.0 found and
+fixed: the config flow crashed building its form (stray arguments in
+the history-size field), private chat requests carried no direction or
+display name for the app, a relayed mesh message was stored in history
+twice, anyone could claim another account's username/email for
+private-chat lookup and recovery, the head's worker-password-reset
+permission had no handler, pending MFA resets and applications could
+not be acted on from the setup page (no list/decide controls), heads
+could not see rooms in their body they were not a member of, blocking
+did not end an existing private chat, and group/member names were not
+escaped on the setup page. A second independent audit then failed
+that build; round 2 fixed: deputies could provision any member's
+bundle and remove heads (now own-bundle/worker-removal only, bundles
+shown once with audited head/admin reissue), unverified fallback
+emergency messages were rebroadcast as trusted warnings (now
+unverified claims on public), and self-set contacts routed private
+chat/recovery with no proof (now username must match the HA login
+and email must be token-verified). Also: X-Forwarded-For trusted
+only with `trust_proxy`, application duplicate/spam caps, approval
+no longer creates an orphan group, MFA two-person rule enforced,
+reset tokens consumed only after success, deputy setup-page buttons
+narrowed to what the server allows, private-request rows carry
+`direction`, `display_name`, and `username` for the other party
+(app 1.27 shape, never email). A third audit then failed round 2;
+round 3 fixed: a head could plant a verified contact on a victim
+and take over recovery/password reset (head/deputy contacts now
+verify only on HA-login match / emailed token / admin-set, and
+password-set uses only the credential username), shown-once
+bundles were not saved after claiming on three paths (restart
+re-showed them; now claim-then-save everywhere), and a deputy
+could add themselves to a room in their body and read its history
+(now refused; head/admin self-add still allowed). Also: form
+tokens carry a random nonce, verified emergency rebroadcasts are
+labelled by authorized node number not claimed name, and contact
+registration is serialized against concurrent double-registration.
+Offline tests pass (52: protocol,
+access control, wiring regressions). Not yet proven on a live Home
 Assistant or live radios. The app side (locking on the phone,
 provisioning import, group chat blocks) is a separate build that must
 implement docs/PROTOCOL.md exactly.
@@ -176,11 +283,33 @@ implement docs/PROTOCOL.md exactly.
 ## Install (private, manual)
 
 1. Install the upstream Meshtastic integration from the Marketplace and
-   set up the gateway radio. Give the gateway two channels: one public
-   channel for public chat and emergency warnings, and a private
-   transport channel with its own key.
+   set up the gateway radio. This integration does not program the
+   radio; set the gateway's channel slots by hand (Meshtastic app /
+   radio settings) to match what you enter in step 3:
+   - Public/emergency slot (default 0): the standard public channel,
+     default LongFast name and default key. Do not rename it or set
+     a custom key, or stock devices will not be on it.
+   - Transport slot (default 1): a private channel with its own key,
+     shared only by the gateway and member apps. Every locked group
+     travels on this one slot.
+   - Fallback slots (default 2-7): spare slots set to common public
+     channel names on the default key (`public`, `Public`,
+     `Meshtastic`, `general`, local names), so a stock device on the
+     wrong channel by mistake is still heard. A slot left unset or
+     set to something else simply catches nothing.
+   Note the gateway's node number, and the node numbers of any
+   department nodes allowed to send verified emergency warnings.
 2. Copy `custom_components/meshtastic_locked_groups` into the Home
    Assistant `custom_components` folder and restart.
 3. Settings > Devices & services > Add integration >
-   Meshtastic Locked Groups. Enter the gateway node number and the
-   channel slots (public and emergency can share one).
+   Meshtastic Locked Groups. Enter the gateway node number (locks
+   the integration to that one gateway), the channel slots from
+   step 1 (public and emergency can share one; transport must be
+   its own slot; fallback slots must not overlap the others), the
+   authorized emergency node numbers, and optionally the email
+   notify service, public base URL, and `trust_proxy` (only behind
+   a trusted proxy/tunnel — see Limits).
+4. Create the first group/body as admin (setup page on the LAN or
+   the `create_group` service), add the head member, and hand them
+   their provisioning bundle in person / by QR. It is shown once;
+   a head/admin reissue is the only way to show it again.

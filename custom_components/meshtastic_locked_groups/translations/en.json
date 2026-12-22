@@ -20,7 +20,8 @@
           "transport_channel": "Private transport channel slot",
           "fallback_channels": "Public fallback channel slots (comma-separated)",
           "notify_service": "Email notify service (e.g. notify.smtp, for password reset)",
-          "public_base_url": "Public setup page base URL (optional, for reset links)"
+          "public_base_url": "Public setup page base URL (optional, for reset links)",
+          "trust_proxy": "Trust X-Forwarded-For (only behind a trusted proxy/tunnel that is the sole path in; off = ignore it)"
         },
         "description": "Channel numbers are the gateway radio's own slots (0-7). Public and emergency are both public, so they can share one slot; emergency warnings carry an EMERGENCY: prefix and are sorted into the emergency block. The transport channel must be a private channel with its own key; every locked group travels on it as app-locked envelopes.",
         "title": "Meshtastic Locked Groups",
@@ -48,7 +49,8 @@
           "transport_channel": "Private transport channel slot",
           "fallback_channels": "Public fallback channel slots (comma-separated)",
           "notify_service": "Email notify service (e.g. notify.smtp, for password reset)",
-          "public_base_url": "Public setup page base URL (optional, for reset links)"
+          "public_base_url": "Public setup page base URL (optional, for reset links)",
+          "trust_proxy": "Trust X-Forwarded-For (only behind a trusted proxy/tunnel that is the sole path in; off = ignore it)"
         },
         "title": "Meshtastic Locked Groups",
         "data_description": {
@@ -69,6 +71,18 @@
         },
         "node_id": {
           "name": "Member node number (optional)"
+        },
+        "user_id": {
+          "name": "Home Assistant user id (optional)"
+        },
+        "role": {
+          "name": "Role"
+        },
+        "email": {
+          "name": "Email (optional, for recovery/private chat)"
+        },
+        "username": {
+          "name": "Username (optional, for recovery/private chat)"
         }
       },
       "name": "Add group member"

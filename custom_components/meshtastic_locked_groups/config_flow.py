@@ -30,6 +30,7 @@ from .const import (
     CONF_PUBLIC_BASE_URL,
     CONF_PUBLIC_CHANNEL,
     CONF_TRANSPORT_CHANNEL,
+    CONF_TRUST_PROXY,
     DEFAULT_EMERGENCY_CHANNEL,
     DEFAULT_FALLBACK_CHANNELS,
     DEFAULT_HISTORY_SIZE,
@@ -91,10 +92,12 @@ def _schema(defaults: dict[str, Any]) -> vol.Schema:
             CONF_PUBLIC_BASE_URL,
             description={"suggested_value": defaults.get(CONF_PUBLIC_BASE_URL)},
         ): selector.TextSelector(),
+        vol.Optional(
+            CONF_TRUST_PROXY,
+            default=bool(defaults.get(CONF_TRUST_PROXY, False)),
+        ): selector.BooleanSelector(),
         vol.Required(
             CONF_HISTORY_SIZE,
-    CONF_NOTIFY_SERVICE,
-    CONF_PUBLIC_BASE_URL,
             default=defaults.get(CONF_HISTORY_SIZE, DEFAULT_HISTORY_SIZE),
         ): selector.NumberSelector(
             selector.NumberSelectorConfig(min=10, max=10000, step=10, mode="box")
@@ -141,6 +144,7 @@ def _validate(user_input: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str
     for key in (CONF_NOTIFY_SERVICE, CONF_PUBLIC_BASE_URL):
         if user_input.get(key):
             data[key] = str(user_input[key]).strip()
+    data[CONF_TRUST_PROXY] = bool(user_input.get(CONF_TRUST_PROXY, False))
     if user_input.get(CONF_GATEWAY_NODE_ID) is not None:
         data[CONF_GATEWAY_NODE_ID] = int(user_input[CONF_GATEWAY_NODE_ID])
     return data, errors

@@ -32,10 +32,15 @@ def _manager(hass: HomeAssistant):
     return next(iter(managers.values()), None)
 
 
-def _source(request: web.Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    return (forwarded.split(",")[0].strip() if forwarded
-            else (request.remote or ""))
+def _source(request: web.Request, trust_proxy: bool = False) -> str:
+    # X-Forwarded-For is spoofable by anyone who can reach HA
+    # directly; trust it only when the admin configured a trusted
+    # proxy/tunnel as the sole path in (trust_proxy option).
+    if trust_proxy:
+        forwarded = request.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return request.remote or ""
 
 
 async def _json_body(request: web.Request) -> dict:
@@ -94,7 +99,7 @@ class PublicFormView(HomeAssistantView):
         manager = _manager(request.app["hass"])
         if manager is None:
             return _reply({"error": "not loaded"}, 503)
-        source = _source(request)
+        source = _source(request, bool(getattr(manager, "trust_proxy", False)))
         data = await _json_body(request)
         path = request.path.rsplit("/", 1)[-1]
         if not manager.limiter.allow(f"public:{path}:{source}", 5, 3600):
@@ -145,7 +150,8 @@ class ActionView(HomeAssistantView):
         try:
             result = await async_dispatch(
                 manager, user.id, bool(user.is_admin),
-                str(data.get("action", "")), data, _source(request))
+                str(data.get("action", "")), data,
+                _source(request, bool(getattr(manager, "trust_proxy", False))))
         except Unauthorized:
             return _reply({"error": "unauthorized"}, 403)
         except HomeAssistantError as err:

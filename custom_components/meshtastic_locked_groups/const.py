@@ -13,6 +13,9 @@ CONF_HISTORY_SIZE = "history_size"
 CONF_FALLBACK_CHANNELS = "fallback_channels"
 CONF_NOTIFY_SERVICE = "notify_service"
 CONF_PUBLIC_BASE_URL = "public_base_url"
+# Only trust X-Forwarded-For when a trusted proxy/tunnel is
+# the sole path in and sets it; default ignore (spoofable).
+CONF_TRUST_PROXY = "trust_proxy"
 
 DEFAULT_TRANSPORT_CHANNEL = 1
 DEFAULT_PUBLIC_CHANNEL = 0
