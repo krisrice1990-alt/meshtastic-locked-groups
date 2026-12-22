@@ -4,6 +4,9 @@
   "after_dependencies": [
     "meshtastic"
   ],
+  "categories": [
+    "messaging_notifications.chat_apps"
+  ],
   "codeowners": [
     "@krisrice1990-alt"
   ],
