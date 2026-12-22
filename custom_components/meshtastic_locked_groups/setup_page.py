@@ -66,8 +66,16 @@ async function loadMe(scroll=true){
   if(me.error)return;
   document.getElementById('workBox').hidden=false;
   let h='';
+  if(me.is_admin&&(me.pending_bodies||[]).length){
+    h+='<h3>Waiting for your approval</h3>';
+    me.pending_bodies.forEach(b=>{
+      h+='<p><b>'+esc(b.body_name)+'</b> — Waiting for admin approval<br><small>Head: '+esc((b.heads||[]).join(', '))+' · '+b.chats+' chat(s), '+b.members+' member(s). Not live: no messages or bundles until you approve and choose its channel.</small></p>';
+      h+='<button onclick="approveBody(\\''+b.body_id+'\\')">Approve and choose channel</button>';
+      h+='<button onclick="rejectBody(\\''+b.body_id+'\\')">Reject and delete</button>';
+    });
+  }
   (me.groups||[]).forEach(g=>{
-    h+='<p><b>'+esc(g.name)+'</b> ('+esc(g.kind)+', epoch '+g.epoch+', you: '+esc(g.my_role)+')<br><small>Body: '+esc(g.body_name)+' — Channel '+g.channel_slot+'</small></p>';
+    h+='<p><b>'+esc(g.name)+'</b> ('+esc(g.kind)+', epoch '+g.epoch+', you: '+esc(g.my_role)+')<br><small>Body: '+esc(g.body_name)+' — '+esc(g.status_text||('Channel '+g.channel_slot))+'</small></p>';
     (g.members||[]).forEach(m=>{h+='<small>#'+m.member_id+' '+esc(m.name)+
       ' ('+esc(m.role)+(m.revoked?', revoked':'')+')</small><br>'});
     if(g.my_role==='head'||g.my_role==='deputy'||me.is_admin){
@@ -77,9 +85,13 @@ async function loadMe(scroll=true){
       h+='<button onclick="renameGroup(\\''+g.group_tag+'\\')">Rename</button>';
       h+='<button onclick="act(\\'audit\\',{body_id:\\''+g.body_id+'\\'})">Body audit log</button>';
     }
-    if(me.is_admin){
+    if(me.is_admin&&g.approval_status==='active'){
       h+='<button onclick="setBodyChannel(\\''+g.body_id+'\\')">Assign this body to a channel (admin)</button>';
+      h+='<button onclick="suspendBody(\\''+g.body_id+'\\')">Suspend this body (admin)</button>';
       if(g.kind==='private')h+='<button onclick="setGroupChannel(\\''+g.group_tag+'\\')">Assign this private chat to a channel (admin)</button>';
+    }
+    if(me.is_admin&&g.approval_status==='suspended'){
+      h+='<button onclick="approveBody(\\''+g.body_id+'\\')">Reactivate and choose channel (admin)</button>';
     }
     if(g.my_role==='head'||me.is_admin){
       h+='<button onclick="createRoom(\\''+g.group_tag+'\\')">Create room in this body</button>';
@@ -122,7 +134,13 @@ function createGroup(){const n=prompt('Group / body name');if(!n)return;
 function createBody(){const n=prompt('Your body name, e.g. Fire Department');if(!n)return;
   const m=prompt('Your name as head');if(!m)return;
   act('create_body',{name:n,member_name:m});
-  alert('Your body starts on the default channel. The admin assigns your body its channel; you run only your own body and chats.');}
+  alert('Created, but NOT live yet. Set up your chats and members, then wait: the admin must approve your body and choose its channel before any bundles or messages work.');}
+function approveBody(body){const c=prompt('Approve this body and choose its channel slot. It goes live on that channel.');if(c)
+  act('approve_body',{body_id:body,channel_slot:Number(c)});}
+function rejectBody(body){if(confirm('Reject and delete this pending body, its chats and members?'))
+  act('reject_body',{body_id:body});}
+function suspendBody(body){if(confirm('Suspend this body? Relay and bundles stop until you reactivate it.'))
+  act('suspend_body',{body_id:body});}
 function setTransportChannels(){const c=prompt('Allowed private transport channel slots, comma-separated, e.g. 1,2. Set each channel up on the gateway/member radios by hand.');if(c)
   act('set_transport_channels',{transport_channels:c});}
 function setBodyChannel(body){const c=prompt('Channel slot for this whole body (all its chats ride it). Members then need a fresh bundle and that channel in that slot on their node.');if(c)

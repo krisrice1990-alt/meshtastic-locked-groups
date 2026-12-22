@@ -113,6 +113,13 @@ class Group:
     # Several groups may share one slot; another set (fire/rescue/
     # ambulance) can be put on another slot.
     channel_slot: int | None = None
+    # Approval gate: a body a head sets up starts "pending" — chats
+    # and members can be set up, but nothing is live (no relay, no
+    # stored locked messages, no bundles) until the top admin
+    # approves it and chooses its channel.  "active" = live.
+    # "suspended" = admin paused a live body.  Groups saved before
+    # this field existed migrate to "active" (already live).
+    approval_status: str = "active"
     ended: bool = False
     downlink_counter: int = 0
     created_at: int = field(default_factory=lambda: int(time.time()))
@@ -221,6 +228,7 @@ class Group:
             "body_name": self.body_name or self.name,
             "kind": self.kind,
             "channel_slot": self.channel_slot,
+            "approval_status": self.approval_status,
             "ended": self.ended,
             "created_at": self.created_at,
             "members": [
@@ -254,6 +262,7 @@ class Group:
             "body_name": self.body_name,
             "kind": self.kind,
             "channel_slot": self.channel_slot,
+            "approval_status": self.approval_status,
             "ended": self.ended,
             "downlink_counter": self.downlink_counter,
             "created_at": self.created_at,
@@ -278,6 +287,7 @@ class Group:
             channel_slot=(int(data["channel_slot"])
                           if data.get("channel_slot") is not None
                           else None),
+            approval_status=str(data.get("approval_status", "active")),
             ended=bool(data.get("ended", False)),
             downlink_counter=int(data.get("downlink_counter", 0)),
             created_at=int(data.get("created_at", 0)),
@@ -321,11 +331,12 @@ def classify_plain(message: str) -> tuple[str, str]:
 
 def create_group(
     name: str, *, body_id: str = "", body_name: str = "", kind: str = "group",
-    channel_slot: int | None = None,
+    channel_slot: int | None = None, approval_status: str = "active",
 ) -> Group:
     group = Group(tag=protocol.new_group_tag(), name=name, epoch=1,
                   group_key=protocol.new_key(), body_name=body_name or name,
-                  kind=kind, channel_slot=channel_slot)
+                  kind=kind, channel_slot=channel_slot,
+                  approval_status=approval_status)
     group.epoch_keys = {group.epoch: group.group_key}
     group.body_id = body_id or group.tag_hex
     return group
@@ -472,12 +483,12 @@ def setup_checks(*, gateway_node_id, gateway_seen: bool,
         "failed {failed_envelopes}, replay drops {replay_drops}, "
         "unknown group {unknown_group}, stale epoch {stale_epoch}, "
         "part sets dropped {part_sets_dropped}, wrong-slot arrivals "
-        "{wrong_slot_arrivals}, expired "
+        "{wrong_slot_arrivals}, not-live drops {not_live_drops}, expired "
         "{part_sets_expired}.".format(
             **{k: counters.get(k, 0) for k in (
                 "failed_envelopes", "replay_drops", "unknown_group",
                 "stale_epoch", "part_sets_dropped", "wrong_slot_arrivals",
-                "part_sets_expired")}))
+                "not_live_drops", "part_sets_expired")}))
     add("Radio setup (manual check)", "manual",
         "Cannot be verified from here. On the gateway radio check "
         "by hand: every transport slot "

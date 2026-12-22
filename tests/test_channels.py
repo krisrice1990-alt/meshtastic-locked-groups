@@ -126,10 +126,11 @@ def test_body_channel_admin_only_heads_locked_to_own_body():
                 pass
             else:
                 raise AssertionError("non-admin changed group channel")
-        # Admin assigns whole body; all its chats move together.
-        out = await m.async_set_body_channel(
+        # Admin approves whole body + chooses channel; all its
+        # chats go live together on that channel.
+        out = await m.async_approve_body(
             "u-admin", True, fire.body_id, 2)
-        assert out["groups_moved"] == 2
+        assert out["groups_live"] == 2
         assert m.effective_channel_slot(fire) == 2
         assert m.effective_channel_slot(room) == 2
         assert m.effective_channel_slot(rescue) == 1
@@ -169,7 +170,7 @@ def test_relay_rotation_and_wrong_slot_arrival_use_assigned_slot():
     async def go():
         m = _manager()
         fire = await m.async_create_body("u-fire", "Fire", "Fay")
-        await m.async_set_body_channel("u-admin", True, fire.body_id, 2)
+        await m.async_approve_body("u-admin", True, fire.body_id, 2)
         member = next(iter(fire.members.values()))
         # Bundle carries the body channel.
         bundle = await m.async_provision_bundle(
@@ -241,9 +242,9 @@ def test_three_bodies_same_channel_then_move_keeps_everything():
             await m.async_create_room(
                 next(iter(body.members.values())).user_id, False,
                 body, body.name + " chat 2")
-        # Top admin puts all three bodies on the SAME channel.
+        # Top admin approves all three onto the SAME channel.
         for body in (fire, rescue, amb):
-            await m.async_set_body_channel(
+            await m.async_approve_body(
                 "u-admin", True, body.body_id, 2)
         assert {m.effective_channel_slot(g)
                 for g in m.groups.values()} == {2}
@@ -293,7 +294,7 @@ def test_admin_sets_allowed_slots_signed_in_head_refused():
             "u-admin", True, "1,2")
         assert out["transport_channels"] == [1, 2]
         # Cannot drop a slot a body is on, or clash fallback/public.
-        await m.async_set_body_channel("u-admin", True, fire.body_id, 2)
+        await m.async_approve_body("u-admin", True, fire.body_id, 2)
         for bad in ("1", "1,3", "0,1", "x"):
             try:
                 await m.async_set_transport_channels(

@@ -122,7 +122,8 @@ class LockedGroupsManager:
                          "fallback_rebroadcasts": 0, "locked_accepted": 0,
                          "relay_sent": 0, "part_sets_dropped": 0,
                          "part_sets_expired": 0,
-                         "signed_emergency_verified": 0, "wrong_slot_arrivals": 0}
+                         "signed_emergency_verified": 0, "wrong_slot_arrivals": 0,
+                         "not_live_drops": 0}
         # HA signing key: private seed only in HA storage, never in
         # bundles/diagnostics/logs/setup page.  Public key goes in
         # bundles + me payload so apps verify every relay.
@@ -211,6 +212,137 @@ class LockedGroupsManager:
         return (group.channel_slot if group.channel_slot is not None
                 else self.transport_channel)
 
+    # -- approval gate ----------------------------------------------------
+    # A body a head sets up is created but NOT live: chats/members
+    # can be set up while pending, but no locked message is stored
+    # or relayed, no bundle is issued, and no key update is sent
+    # until the top admin approves the body and chooses its
+    # channel in the same step.  Admin-created bodies are active
+    # immediately (the admin is the approver).  Existing bodies
+    # from before this gate migrate active.
+
+    def body_groups(self, body_id: str) -> list[Group]:
+        return [g for g in self.groups.values()
+                if (g.body_id or g.tag_hex) == body_id]
+
+    def is_live(self, group: Group) -> bool:
+        return group.approval_status == "active" and not group.ended
+
+    def _require_live(self, group: Group) -> None:
+        if group.approval_status == "pending":
+            raise HomeAssistantError(
+                "waiting for admin approval: this body is not live "
+                "yet, so no bundles or messages until the admin "
+                "approves it and chooses its channel")
+        if group.approval_status == "suspended":
+            raise HomeAssistantError(
+                "this body is suspended by the admin and is not "
+                "live; no bundles or messages until the admin "
+                "reactivates it")
+        if not self.is_live(group):
+            raise HomeAssistantError("this group is not live")
+
+    def pending_bodies(self) -> list[dict]:
+        """Admin approval queue: plain facts, no secrets/content."""
+        queue = []
+        seen = set()
+        for group in self.groups.values():
+            body_id = group.body_id or group.tag_hex
+            if body_id in seen or group.approval_status != "pending":
+                continue
+            seen.add(body_id)
+            rooms = self.body_groups(body_id)
+            heads = sorted({m.name for g in rooms
+                            for m in g.members.values()
+                            if m.role == "head" and not m.revoked})
+            queue.append({
+                "body_id": body_id,
+                "body_name": group.body_name or group.name,
+                "heads": heads,
+                "chats": sum(1 for g in rooms if g.kind == "group"),
+                "private_chats": sum(1 for g in rooms
+                                     if g.kind == "private"),
+                "members": sum(1 for g in rooms
+                               for m in g.members.values()
+                               if not m.revoked),
+                "created_at": min(g.created_at for g in rooms),
+                "status": "pending",
+                "status_text": "Waiting for admin approval",
+            })
+        return sorted(queue, key=lambda b: b["created_at"])
+
+    async def async_approve_body(self, actor: str, is_admin: bool,
+                                 body_id: str, slot: Any) -> dict:
+        """Top admin approves a pending/suspended body AND chooses
+        its channel in the same step; only then is it live."""
+        if not is_admin:
+            raise Unauthorized
+        if slot is None:
+            raise HomeAssistantError(
+                "choose a channel to approve this body")
+        slot = self._validate_channel_slot(slot)
+        rooms = self.body_groups(body_id)
+        if not rooms:
+            raise HomeAssistantError("unknown body")
+        if all(g.approval_status == "active" for g in rooms):
+            raise HomeAssistantError(
+                "this body is already live; use channel assignment "
+                "to move it")
+        for room in rooms:
+            room.approval_status = "active"
+            room.channel_slot = slot
+        self.audit(actor, "approve_body", target=body_id,
+                   body_id=body_id, detail=f"channel {slot}")
+        await self.async_save_state()
+        return {"body_id": body_id, "status": "active",
+                "channel_slot": slot,
+                "groups_live": len(rooms),
+                "next": "body is live; show each member their "
+                        "bundle once and load that channel in "
+                        "that slot on their node"}
+
+    async def async_reject_body(self, actor: str, is_admin: bool,
+                                body_id: str) -> dict:
+        """Top admin rejects a pending body: it and its chats/
+        members are deleted.  Audit entry stays, no content."""
+        if not is_admin:
+            raise Unauthorized
+        rooms = self.body_groups(body_id)
+        if not rooms:
+            raise HomeAssistantError("unknown body")
+        if not any(g.approval_status == "pending" for g in rooms):
+            raise HomeAssistantError(
+                "only a pending body can be rejected; suspend a "
+                "live body instead")
+        name = rooms[0].body_name or rooms[0].name
+        for room in rooms:
+            self.groups.pop(room.tag, None)
+            self._history.pop(room.tag_hex, None)
+        self.audit(actor, "reject_body", target=body_id,
+                   body_id=body_id, detail=name)
+        await self.async_save_state()
+        return {"body_id": body_id, "rejected": True,
+                "groups_deleted": len(rooms)}
+
+    async def async_suspend_body(self, actor: str, is_admin: bool,
+                                 body_id: str) -> dict:
+        """Top admin pauses a live body: relay, bundles, and key
+        updates stop until the admin reactivates it with
+        approve_body (choosing its channel again)."""
+        if not is_admin:
+            raise Unauthorized
+        rooms = self.body_groups(body_id)
+        if not rooms:
+            raise HomeAssistantError("unknown body")
+        if not any(g.approval_status == "active" for g in rooms):
+            raise HomeAssistantError("this body is not live")
+        for room in rooms:
+            room.approval_status = "suspended"
+        self.audit(actor, "suspend_body", target=body_id,
+                   body_id=body_id)
+        await self.async_save_state()
+        return {"body_id": body_id, "status": "suspended"}
+
     def _validate_channel_slot(self, slot: Any) -> int:
         try:
             slot = int(slot)
@@ -298,6 +430,10 @@ class LockedGroupsManager:
                  and g.kind == "group"]
         if not rooms:
             raise HomeAssistantError("unknown body")
+        if any(g.approval_status != "active" for g in rooms):
+            raise HomeAssistantError(
+                "this body is not live; approve it and choose its "
+                "channel in the approval step")
         for room in rooms:
             room.channel_slot = slot
         self.audit(actor, "set_body_channel", target=body_id,
@@ -321,6 +457,7 @@ class LockedGroupsManager:
             raise HomeAssistantError(
                 "this chat follows its body's channel; assign the "
                 "whole body instead")
+        self._require_live(group)
         slot = self._validate_channel_slot(slot)
         group.channel_slot = slot
         self.audit(actor, "set_group_channel", target=group.tag_hex,
@@ -341,21 +478,53 @@ class LockedGroupsManager:
         return group
 
     async def async_create_body(self, actor: str, name: str,
-                                member_name: str = "") -> Group:
+                                member_name: str = "",
+                                is_admin: bool = False,
+                                channel_slot: Any = None) -> Group:
         """A logged-in head sets up their own body (Fire/Rescue/
         Ambulance): they become its head, locked out from every
-        other body.  Channel starts on the default transport
-        slot until Kris/admin assigns the body its channel."""
+        other body, and can set up chats/members — but the body
+        is PENDING, not live, until the top admin approves it
+        and chooses its channel.  An admin-created body is
+        active immediately (the admin is the approver)."""
         if not actor:
             raise Unauthorized
-        group = create_group(name.strip() or "Body")
+        clean = name.strip() or "Body"
+        # Duplicate body names are refused so a second "Fire
+        # Department" cannot impersonate the real one in the
+        # approval queue.
+        existing = {(g.body_name or g.name).strip().lower()
+                    for g in self.groups.values()
+                    if g.kind == "group" and not g.ended}
+        if clean.lower() in existing:
+            raise HomeAssistantError(
+                f"a body named {clean!r} already exists; ask the "
+                "admin if that is your body")
+        if not is_admin:
+            pending_mine = {
+                (g.body_id or g.tag_hex) for g in self.groups.values()
+                if g.approval_status == "pending"
+                and self.role_in_body(g.body_id or g.tag_hex,
+                                      actor) == "head"}
+            if len(pending_mine) >= 3:
+                raise HomeAssistantError(
+                    "you already have 3 bodies waiting for admin "
+                    "approval")
+            if channel_slot is not None:
+                raise Unauthorized  # only admin chooses channel
+        slot = (self._validate_channel_slot(channel_slot)
+                if channel_slot is not None else None)
+        status = "active" if is_admin else "pending"
+        group = create_group(clean, channel_slot=slot,
+                             approval_status=status)
         while group.tag in self.groups:
-            group = create_group(name.strip() or "Body")
+            group = create_group(clean, channel_slot=slot,
+                                 approval_status=status)
         self.groups[group.tag] = group
-        group.add_member(member_name.strip() or name.strip() or "Head",
+        group.add_member(member_name.strip() or clean or "Head",
                          user_id=actor, role="head")
         self.audit(actor, "create_body", target=group.tag_hex,
-                   body_id=group.body_id)
+                   body_id=group.body_id, detail=status)
         await self.async_save_state()
         return group
 
@@ -443,6 +612,10 @@ class LockedGroupsManager:
                                        role: str = "worker",
                                        actor: str = "",
                                        is_admin: bool = False):
+        if group.approval_status == "suspended" and not is_admin:
+            raise HomeAssistantError(
+                "this body is suspended by the admin; members "
+                "cannot change until it is reactivated")
         actor_role = self.role_in_body(
             group.body_id or group.tag_hex, actor)
         # A deputy must not add their own user_id to a room in their
@@ -476,6 +649,7 @@ class LockedGroupsManager:
         member = group.members.get(member_id)
         if member is None or member.revoked:
             raise HomeAssistantError("unknown member_id")
+        self._require_live(group)  # no bundles before approval
         own = bool(actor) and member.user_id == actor
         manager_role = is_admin or self.role_in_body(
             group.body_id or group.tag_hex, actor) == "head"
@@ -502,11 +676,13 @@ class LockedGroupsManager:
         self._require(actor, is_admin, "create_room", base)
         room = create_group(name, body_id=base.body_id or base.tag_hex,
                             body_name=base.body_name or base.name,
-                            channel_slot=base.channel_slot)
+                            channel_slot=base.channel_slot,
+                            approval_status=base.approval_status)
         while room.tag in self.groups:
             room = create_group(name, body_id=base.body_id or base.tag_hex,
                                 body_name=base.body_name or base.name,
-                                channel_slot=base.channel_slot)
+                                channel_slot=base.channel_slot,
+                                approval_status=base.approval_status)
         self.groups[room.tag] = room
         # The head who creates a room is head of it too.
         creator = self.member_for_user(base, actor)
@@ -521,6 +697,10 @@ class LockedGroupsManager:
     async def async_remove_member(self, actor: str, is_admin: bool,
                                   group: Group, member_id: int) -> dict:
         self._require(actor, is_admin, "remove_member", group)
+        if group.approval_status == "suspended" and not is_admin:
+            raise HomeAssistantError(
+                "this body is suspended by the admin; members "
+                "cannot change until it is reactivated")
         member = group.members.get(member_id)
         if member is None:
             raise HomeAssistantError("unknown member_id")
@@ -587,27 +767,40 @@ class LockedGroupsManager:
         # not a member and cannot read it over any surface (there
         # is no history read surface at all).
         head_bodies = sorted(self.bodies_with_role(actor, ("head",)))
-        body_id = head_bodies[0] if head_bodies and not is_admin else ""
+        # Prefer a live body; a private chat under a pending body
+        # is pending too (same approval gate, no bundles yet).
+        live_bodies = [b for b in head_bodies
+                       if any(g.approval_status == "active"
+                              for g in self.body_groups(b))]
+        body_id = ((live_bodies or head_bodies)[0]
+                   if head_bodies and not is_admin else "")
         # Private chat channel: explicit admin slot wins; a head's
         # private chat rides their body's channel; else default.
         slot = None
+        status = "active"
+        base = None
+        if body_id:
+            base = next((g for g in self.groups.values()
+                         if (g.body_id or g.tag_hex) == body_id), None)
+            if base is not None:
+                status = base.approval_status
         if channel_slot is not None:
             if not is_admin:
                 raise Unauthorized
             slot = self._validate_channel_slot(channel_slot)
-        elif body_id:
-            base = next((g for g in self.groups.values()
-                         if (g.body_id or g.tag_hex) == body_id), None)
-            slot = base.channel_slot if base is not None else None
+        elif base is not None:
+            slot = base.channel_slot
         group = create_group(name.strip() or "Private chat",
                              body_id=body_id,
                              body_name="Private chat" if body_id else "",
-                             kind="private", channel_slot=slot)
+                             kind="private", channel_slot=slot,
+                             approval_status=status)
         while group.tag in self.groups:
             group = create_group(name.strip() or "Private chat",
                                  body_id=body_id,
                                  body_name="Private chat" if body_id else "",
-                                 kind="private", channel_slot=slot)
+                                 kind="private", channel_slot=slot,
+                                 approval_status=status)
         self.groups[group.tag] = group
         created = []
         for spec, member_name in zip(members, names):
@@ -664,6 +857,14 @@ class LockedGroupsManager:
                 "body_id": group.body_id or group.tag_hex,
                 "body_name": group.body_name or group.name,
                 "kind": group.kind, "epoch": group.epoch,
+                "approval_status": group.approval_status,
+                "status_text": (
+                    "Waiting for admin approval"
+                    if group.approval_status == "pending" else
+                    "Suspended by admin"
+                    if group.approval_status == "suspended" else
+                    f"Live on Channel "
+                    f"{self.effective_channel_slot(group)}"),
                 "channel_slot": self.effective_channel_slot(group),
                 "ended": group.ended,
                 "my_role": "admin" if is_admin else
@@ -674,6 +875,8 @@ class LockedGroupsManager:
                                in ("head", "deputy")) else [],
             })
         return {"is_admin": is_admin, "groups": groups,
+                "pending_bodies": self.pending_bodies()
+                if is_admin else [],
                 "transport_channels": list(self.transport_channels),
                 "default_channel_slot": self.transport_channel,
                 "server_public_key": base64.b64encode(
@@ -704,6 +907,10 @@ class LockedGroupsManager:
             "groups": sum(1 for g in self.groups.values()
                           if g.kind == "group" and not g.ended),
             "bodies": len(bodies),
+            "pending_bodies": len(self.pending_bodies()),
+            "suspended_bodies": len({
+                (g.body_id or g.tag_hex) for g in self.groups.values()
+                if g.approval_status == "suspended"}),
             "private_chats": sum(1 for g in self.groups.values()
                                  if g.kind == "private" and not g.ended),
             "members": sum(1 for g in self.groups.values()
@@ -757,6 +964,7 @@ class LockedGroupsManager:
         uplink).  Long text splits into signed relay parts.
         Returns True (it went out over the mesh).
         """
+        self._require_live(group)  # pending/suspended: not live
         if len(text.encode("utf-8")) > protocol.max_message_bytes():
             raise protocol.ProtocolError(
                 f"message too long: {len(text.encode('utf-8'))} bytes, "
@@ -820,6 +1028,12 @@ class LockedGroupsManager:
     async def async_rotate_group(self, group: Group) -> int:
         envelopes = group.rotate_key()
         await self.async_save_state()
+        if not self.is_live(group):
+            # Pending/suspended/ended: key turns inside HA only,
+            # no key update is sent over the mesh.  Pending
+            # members have no bundles yet, so nothing breaks;
+            # after a suspension member change, re-provision.
+            return 0
         slot = self.effective_channel_slot(group)
         for envelope in envelopes:
             await self._async_send_mesh_text(envelope, slot)
@@ -991,6 +1205,14 @@ class LockedGroupsManager:
             self.counters["unknown_group"] += 1
             _LOGGER.debug("Locked message for unknown group tag; dropped")
             return
+        if not self.is_live(group):
+            # Pending/suspended body: created but not live.  Drop
+            # before storing or relaying anything.
+            self.counters["not_live_drops"] += 1
+            _LOGGER.debug(
+                "Locked message for not-live group %s; dropped",
+                group.tag_hex)
+            return
         # Valid envelope on the wrong slot is still accepted
         # (authenticated by its keys) and relayed back on the
         # group's ASSIGNED slot, never the arrival slot.
@@ -1101,6 +1323,7 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
     async def add_member_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
         group = manager.group_by_tag_hex(call.data["group_tag"])
+        manager._require_live(group)  # no bundles before approval
         member = await manager.async_add_member(
             group, call.data["name"], node_id=call.data.get("node_id"),
             user_id=call.data.get("user_id"),
@@ -1174,6 +1397,22 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
             call.context.user_id or "system", True, group,
             call.data["channel_slot"])
 
+    async def approve_body_service(call: ServiceCall) -> dict[str, Any]:
+        await _async_require_admin(hass, call)
+        return await manager.async_approve_body(
+            call.context.user_id or "system", True,
+            call.data["body_id"], call.data["channel_slot"])
+
+    async def reject_body_service(call: ServiceCall) -> dict[str, Any]:
+        await _async_require_admin(hass, call)
+        return await manager.async_reject_body(
+            call.context.user_id or "system", True, call.data["body_id"])
+
+    async def suspend_body_service(call: ServiceCall) -> dict[str, Any]:
+        await _async_require_admin(hass, call)
+        return await manager.async_suspend_body(
+            call.context.user_id or "system", True, call.data["body_id"])
+
     async def list_groups_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
         groups = []
@@ -1224,6 +1463,16 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
              vol.Required("text"): cv.string,
          }), SupportsResponse.NONE),
         ("list_groups", list_groups_service, vol.Schema({}), SupportsResponse.ONLY),
+        ("approve_body", approve_body_service,
+         vol.Schema({vol.Required("body_id"): cv.string,
+                     vol.Required("channel_slot"): vol.Coerce(int)}),
+         SupportsResponse.ONLY),
+        ("reject_body", reject_body_service,
+         vol.Schema({vol.Required("body_id"): cv.string}),
+         SupportsResponse.ONLY),
+        ("suspend_body", suspend_body_service,
+         vol.Schema({vol.Required("body_id"): cv.string}),
+         SupportsResponse.ONLY),
     ]
     for name, handler, schema, supports in services:
         hass.services.async_register(
@@ -1263,6 +1512,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "create_group", "add_member", "revoke_member", "rotate_group_key",
         "send_group_message", "send_plain_message", "list_groups",
         "set_body_channel", "set_group_channel",
+        "approve_body", "reject_body", "suspend_body",
     ):
         hass.services.async_remove(DOMAIN, service)
     return True

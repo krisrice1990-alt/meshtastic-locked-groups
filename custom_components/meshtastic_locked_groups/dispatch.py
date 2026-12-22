@@ -30,13 +30,33 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
     if action == "create_body":
         # Fire/Rescue/Ambulance head sets up their own body and
         # becomes its head; locked out from every other body.
-        # Channel stays default until admin assigns the body one.
+        # Created but NOT live: pending until the top admin
+        # approves it and chooses its channel.  Admin-created
+        # is active immediately.
         room = await manager.async_create_body(
             actor, str(data.get("name", "")).strip() or "Body",
-            str(data.get("member_name", "")))
+            str(data.get("member_name", "")), is_admin=is_admin,
+            channel_slot=data.get("channel_slot"))
         return {"group_tag": room.tag_hex, "name": room.name,
                 "body_id": room.body_id,
+                "approval_status": room.approval_status,
+                "status_text": (
+                    "Waiting for admin approval"
+                    if room.approval_status == "pending" else
+                    f"Live on Channel "
+                    f"{manager.effective_channel_slot(room)}"),
                 "channel_slot": manager.effective_channel_slot(room)}
+    if action == "approve_body":
+        # Top admin only, channel chosen in the same step.
+        return await manager.async_approve_body(
+            actor, is_admin, str(data.get("body_id", "")),
+            data.get("channel_slot"))
+    if action == "reject_body":
+        return await manager.async_reject_body(
+            actor, is_admin, str(data.get("body_id", "")))
+    if action == "suspend_body":
+        return await manager.async_suspend_body(
+            actor, is_admin, str(data.get("body_id", "")))
     if action == "set_transport_channels":
         return await manager.async_set_transport_channels(
             actor, is_admin, data.get("transport_channels"))
@@ -95,6 +115,14 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
             actor=actor, is_admin=is_admin)
         manager.audit(actor, "add_member", target=str(member.member_id),
                       body_id=group.body_id or group.tag_hex, source=source)
+        if not manager.is_live(group):
+            # Setup while pending is fine; bundles are not issued
+            # until the admin approves the body and picks channel.
+            await manager.async_save_state()
+            return {"member_id": member.member_id,
+                    "provisioning_bundle": None,
+                    "limit": "waiting for admin approval: no bundle "
+                             "until the body is live"}
         if is_admin or manager.role_in_body(
                 group.body_id or group.tag_hex, actor) == "head":
             # Bundle shown once, to the head/admin who asked.  Claim

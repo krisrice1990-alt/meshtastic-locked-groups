@@ -161,3 +161,14 @@ slot. Rotation key updates go on the assigned slot. Old bundles
 without `channel_slot` default to slot 1. After a body moves
 channel, members must be re-provisioned and load that channel
 name/key into that slot on their nodes.
+
+## Approval gate
+
+A head-created body starts pending: created, chats/members can be
+set up, but not live. The integration drops locked envelopes for
+a pending/suspended group before storing or relaying (counted as
+not-live drops), issues no provisioning bundle, and sends no key
+updates. The top admin approves the body and chooses its channel
+in one signed-in step; only then do bundles and relay work.
+Reject deletes a pending body. Admin-created bodies are live
+immediately; bodies from before the gate migrate live.

@@ -81,6 +81,14 @@ proposed upstream.
   one history of record, at the cost of double airtime and Home
   Assistant/gateway being required for group delivery. Public and
   emergency plain channels keep working without HA.
+- **Approval gate (v0.4.2)**: a head-created body is pending —
+  setup allowed, but no relay, no stored locked messages, no
+  bundles, no key updates sent — until the top admin approves
+  it and chooses its channel in the same signed-in step.
+  Reject deletes a pending body; suspend pauses a live one
+  (reactivate = approve again with a channel). Admin-created
+  bodies are active immediately; pre-gate bodies migrate active.
+  Duplicate body names refused; max 3 pending per head.
 - **No presence, relay always (v0.4.0)**: the v0.3.3 presence
   check-in was removed on Kris's order. Locked relay always fires
   over the mesh; there is no check-in, no relay gating, and no

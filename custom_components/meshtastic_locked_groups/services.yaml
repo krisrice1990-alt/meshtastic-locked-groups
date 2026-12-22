@@ -123,3 +123,31 @@ set_group_channel:
           min: 0
           max: 7
           mode: box
+
+approve_body:
+  fields:
+    body_id:
+      required: true
+      selector:
+        text: {}
+    channel_slot:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 7
+          mode: box
+
+reject_body:
+  fields:
+    body_id:
+      required: true
+      selector:
+        text: {}
+
+suspend_body:
+  fields:
+    body_id:
+      required: true
+      selector:
+        text: {}

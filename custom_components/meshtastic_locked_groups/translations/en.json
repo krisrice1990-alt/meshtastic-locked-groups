@@ -171,6 +171,36 @@
           "name": "Channel slot"
         }
       }
+    },
+    "approve_body": {
+      "name": "Approve body and choose channel",
+      "description": "Top admin approves a pending body and chooses its channel in the same step; only then is it live. Admin only.",
+      "fields": {
+        "body_id": {
+          "name": "Body id"
+        },
+        "channel_slot": {
+          "name": "Channel slot"
+        }
+      }
+    },
+    "reject_body": {
+      "name": "Reject pending body",
+      "description": "Top admin rejects a pending body; it and its chats/members are deleted. Admin only.",
+      "fields": {
+        "body_id": {
+          "name": "Body id"
+        }
+      }
+    },
+    "suspend_body": {
+      "name": "Suspend body",
+      "description": "Top admin pauses a live body: relay and bundles stop until reactivated with approve_body. Admin only.",
+      "fields": {
+        "body_id": {
+          "name": "Body id"
+        }
+      }
     }
   }
 }

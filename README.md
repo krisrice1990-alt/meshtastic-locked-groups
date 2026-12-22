@@ -62,6 +62,19 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   **After a body moves channel, re-provision its members** (fresh
   bundle showing the new channel) **and load that channel name/key
   into that slot on their nodes**, or they will not hear it.
+- **Approval before live.** When Fire/Rescue/Ambulance sign in and
+  submit their body, it is created but **not live**: the head can
+  set up chats and members, but no locked message is stored or
+  relayed, no provisioning bundle is issued, and no key update is
+  sent. The top admin sees a plain pending queue on the setup
+  page (body, head, chats/members counts), then **approves and
+  chooses the channel in the same step** — only then is the body
+  live and bundles can be shown. The admin can instead reject a
+  pending body (deleted) or suspend a live body (relay/bundles
+  stop until reactivated by approving again with a channel).
+  Heads see "Waiting for admin approval" or "Live on Channel N"
+  and cannot approve themselves. An admin-created body is live
+  immediately. Duplicate body names are refused.
 
 ## How it hooks upstream
 
@@ -144,6 +157,10 @@ mesh to reconnect to Home Assistant (later step, not built).
   to a private transport slot. Admin only.
 - `set_group_channel` — admin assigns a private chat / standalone
   group to a slot. Body chats follow their body's channel.
+- `approve_body` — top admin approves a pending/suspended body
+  and chooses its channel; only then is it live.
+- `reject_body` — top admin rejects a pending body (deleted).
+- `suspend_body` — top admin pauses a live body.
 
 ## Limits, stated plain
 
@@ -218,7 +235,11 @@ relay always fires over the mesh, bundle paste is the only
 provisioning, and the signed mesh downlink is the only receive
 path. **Re-provision every member after upgrading** — old MLG1
 envelopes/bundles do not work, fresh bundles carry the server
-public key. Offline tests pass (46). Not live-proven yet on Home
+public key. v0.4.1: per-body channel assignment, admin only.
+v0.4.2: approval gate — a head-submitted body is created but
+not live until the top admin approves it and chooses its
+channel; reject/suspend included. Offline tests pass (53).
+Not live-proven yet on Home
 Assistant or radios; that live test is the verdict.
 
 ## Install (private, manual)
