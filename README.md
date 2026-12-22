@@ -1,11 +1,17 @@
 # Meshtastic Locked Groups
 
-Private Home Assistant integration. A locked group messaging
+Home Assistant integration. A locked group messaging
 layer on top of the upstream
 [meshtastic/home-assistant](https://github.com/meshtastic/home-assistant)
 integration. Not a fork: upstream owns the radio, this owns the locking.
 
 Privacy, chat rules, admin access, and honest limits: [POLICY.md](POLICY.md) — same words in the app and on the setup web page.
+
+## The app
+
+Mesh Messenger app (Android): https://github.com/krisrice1990-alt/mesh-messenger
+
+The app and this integration talk over Meshtastic only, no internet.
 
 ## The design
 
