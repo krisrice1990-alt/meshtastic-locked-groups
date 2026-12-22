@@ -27,11 +27,34 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
 
     if action == "me":
         return manager.me_payload(user_id, is_admin)
+    if action == "create_body":
+        # Fire/Rescue/Ambulance head sets up their own body and
+        # becomes its head; locked out from every other body.
+        # Channel stays default until admin assigns the body one.
+        room = await manager.async_create_body(
+            actor, str(data.get("name", "")).strip() or "Body",
+            str(data.get("member_name", "")))
+        return {"group_tag": room.tag_hex, "name": room.name,
+                "body_id": room.body_id,
+                "channel_slot": manager.effective_channel_slot(room)}
+    if action == "set_transport_channels":
+        return await manager.async_set_transport_channels(
+            actor, is_admin, data.get("transport_channels"))
+    if action == "set_body_channel":
+        # Admin assigns body -> channel.  Heads cannot change
+        # any channel, their own included.
+        return await manager.async_set_body_channel(
+            actor, is_admin, str(data.get("body_id", "")),
+            data.get("channel_slot"))
+    if action == "set_group_channel" and group is not None:
+        return await manager.async_set_group_channel(
+            actor, is_admin, group, data.get("channel_slot"))
     if action == "create_group":
         if not is_admin:
             raise Unauthorized
         room = await manager.async_create_group(
-            str(data.get("name", "")).strip() or "Group")
+            str(data.get("name", "")).strip() or "Group",
+            channel_slot=data.get("channel_slot"))
         manager.audit(actor, "create_group", target=room.tag_hex,
                       body_id=room.body_id, source=source)
         await manager.async_save_state()
@@ -78,7 +101,8 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
             # first, then save, so shown-once survives a restart.
             bundle = group.claim_bundle(
                 member, actor,
-                server_public_key=manager.signing_public_key)
+                server_public_key=manager.signing_public_key,
+                channel_slot=manager.effective_channel_slot(group))
             manager.audit(actor, "provisioning_shown",
                           target=str(member.member_id),
                           body_id=group.body_id or group.tag_hex,
@@ -132,7 +156,8 @@ async def async_dispatch(manager: "LockedGroupsManager", user_id: str | None,
     if action == "create_private":
         return await manager.async_create_private(
             actor, is_admin, str(data.get("name", "")),
-            list(data.get("members") or []))
+            list(data.get("members") or []),
+            channel_slot=data.get("channel_slot"))
     if action == "end_private" and group is not None:
         return await manager.async_end_private(actor, is_admin, group.tag_hex)
     raise HomeAssistantError(f"unknown action {action!r}")

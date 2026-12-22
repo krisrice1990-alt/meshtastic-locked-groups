@@ -108,6 +108,11 @@ class Group:
     body_id: str = ""
     body_name: str = ""
     kind: str = "group"
+    # Assigned private transport slot.  None = the integration's
+    # default transport slot (existing groups migrate to that).
+    # Several groups may share one slot; another set (fire/rescue/
+    # ambulance) can be put on another slot.
+    channel_slot: int | None = None
     ended: bool = False
     downlink_counter: int = 0
     created_at: int = field(default_factory=lambda: int(time.time()))
@@ -166,6 +171,7 @@ class Group:
     def claim_bundle(self, member: Member, actor: str,
                      reissue: bool = False,
                      server_public_key: bytes | None = None,
+                     channel_slot: int = 1,
                      ) -> dict[str, Any] | None:
         """Shown-once bundle disclosure.  First show marks the member;
         a repeat returns None unless reissue=True (callers restrict
@@ -175,11 +181,13 @@ class Group:
         member.bundle_shown_at = int(time.time())
         member.bundle_shown_by = actor
         return self.provisioning_bundle(
-            member, server_public_key=server_public_key)
+            member, server_public_key=server_public_key,
+            channel_slot=channel_slot)
 
     def provisioning_bundle(
         self, member: Member,
         server_public_key: bytes | None = None,
+        channel_slot: int = 1,
     ) -> dict[str, Any]:
         """Everything one member app needs.  Contains secrets: hand it to
         that member only, over a channel you trust (in person / QR).
@@ -197,6 +205,10 @@ class Group:
             "member_id": member.member_id,
             "member_name": member.name,
             "member_secret": _b64(member.secret),
+            # Slot the app sends this group's uplinks on.  The
+            # member's node must have this group's private channel
+            # name/key set up in this slot (manual radio setup).
+            "channel_slot": int(channel_slot),
         }
 
     def public_dict(self) -> dict[str, Any]:
@@ -208,6 +220,7 @@ class Group:
             "body_id": self.body_id or self.tag_hex,
             "body_name": self.body_name or self.name,
             "kind": self.kind,
+            "channel_slot": self.channel_slot,
             "ended": self.ended,
             "created_at": self.created_at,
             "members": [
@@ -240,6 +253,7 @@ class Group:
             "body_id": self.body_id,
             "body_name": self.body_name,
             "kind": self.kind,
+            "channel_slot": self.channel_slot,
             "ended": self.ended,
             "downlink_counter": self.downlink_counter,
             "created_at": self.created_at,
@@ -261,6 +275,9 @@ class Group:
             body_id=str(data.get("body_id", "")),
             body_name=str(data.get("body_name", "")),
             kind=str(data.get("kind", "group")),
+            channel_slot=(int(data["channel_slot"])
+                          if data.get("channel_slot") is not None
+                          else None),
             ended=bool(data.get("ended", False)),
             downlink_counter=int(data.get("downlink_counter", 0)),
             created_at=int(data.get("created_at", 0)),
@@ -303,11 +320,12 @@ def classify_plain(message: str) -> tuple[str, str]:
 
 
 def create_group(
-    name: str, *, body_id: str = "", body_name: str = "", kind: str = "group"
+    name: str, *, body_id: str = "", body_name: str = "", kind: str = "group",
+    channel_slot: int | None = None,
 ) -> Group:
     group = Group(tag=protocol.new_group_tag(), name=name, epoch=1,
                   group_key=protocol.new_key(), body_name=body_name or name,
-                  kind=kind)
+                  kind=kind, channel_slot=channel_slot)
     group.epoch_keys = {group.epoch: group.group_key}
     group.body_id = body_id or group.tag_hex
     return group
@@ -359,7 +377,9 @@ def setup_checks(*, gateway_node_id, gateway_seen: bool,
                  public_channel: int, emergency_channel: int,
                  transport_channel: int, fallback_channels,
                  authorized_emergency_nodes,
-                 signing_fingerprint: str, counters: dict) -> list[dict]:
+                 signing_fingerprint: str, counters: dict,
+                 transport_channels=None,
+                 groups_per_slot=None) -> list[dict]:
     """Plain pass/warn setup list.  No secrets, and radio-side
     facts the integration cannot see are listed as manual checks,
     never faked as passes."""
@@ -381,24 +401,40 @@ def setup_checks(*, gateway_node_id, gateway_seen: bool,
         add("Gateway node", "warn",
             f"Gateway node {gateway_node_id} set but not heard yet. "
             "Check the gateway radio is on and upstream sees it.")
+    transports = sorted(set(transport_channels or [transport_channel]))
     slots = {"public": public_channel, "emergency": emergency_channel,
              "transport": transport_channel}
-    if not all(0 <= v <= 7 for v in slots.values()):
+    clash = sorted(set(transports) & {public_channel, emergency_channel})
+    if not all(0 <= v <= 7 for v in list(slots.values()) + transports):
         add("Channel slots", "warn",
-            f"Slot out of range 0-7: {slots}.")
-    elif transport_channel in (public_channel, emergency_channel):
+            f"Slot out of range 0-7: {slots}, transport {transports}.")
+    elif clash:
         add("Channel slots", "warn",
-            "Transport slot is the same as public/emergency. Locked "
-            "traffic needs its own private slot.")
+            f"Transport slot(s) {clash} clash with public/emergency. "
+            "Locked traffic needs its own private slot(s); groups "
+            "assigned there will leak onto a public channel name.")
+    elif transport_channel not in transports:
+        add("Channel slots", "warn",
+            f"Default transport slot {transport_channel} is not in "
+            f"the allowed transport slots {transports}. Add it in "
+            "the integration options.")
     else:
         shared = ("public and emergency share slot "
                   f"{public_channel}" if public_channel == emergency_channel
                   else f"public slot {public_channel}, emergency "
                        f"slot {emergency_channel}")
+        per_slot = ""
+        if groups_per_slot:
+            per_slot = "; groups per slot " + ", ".join(
+                f"slot {slot}: {count}" for slot, count in
+                sorted(groups_per_slot.items()))
         add("Channel slots", "pass",
-            f"{shared}; locked transport slot {transport_channel}.")
-    overlap = sorted(set(fallback_channels) & {
-        public_channel, emergency_channel, transport_channel})
+            f"{shared}; locked transport slot(s) {transports} "
+            f"(default {transport_channel}){per_slot}. Several "
+            "groups can share one slot; another set can use "
+            "another slot.")
+    overlap = sorted(set(fallback_channels) & (
+        {public_channel, emergency_channel} | set(transports)))
     if overlap:
         add("Fallback slots", "warn",
             f"Fallback slots {overlap} overlap a main slot.")
@@ -435,16 +471,21 @@ def setup_checks(*, gateway_node_id, gateway_seen: bool,
     add("Envelope counters", "pass",
         "failed {failed_envelopes}, replay drops {replay_drops}, "
         "unknown group {unknown_group}, stale epoch {stale_epoch}, "
-        "part sets dropped {part_sets_dropped}, expired "
+        "part sets dropped {part_sets_dropped}, wrong-slot arrivals "
+        "{wrong_slot_arrivals}, expired "
         "{part_sets_expired}.".format(
             **{k: counters.get(k, 0) for k in (
                 "failed_envelopes", "replay_drops", "unknown_group",
-                "stale_epoch", "part_sets_dropped",
+                "stale_epoch", "part_sets_dropped", "wrong_slot_arrivals",
                 "part_sets_expired")}))
     add("Radio setup (manual check)", "manual",
         "Cannot be verified from here. On the gateway radio check "
-        "by hand: transport slot has the private channel name/key, "
-        "public slot is standard LongFast, node name is generic, "
+        "by hand: every transport slot "
+        f"{transports} has its private channel name/key, public "
+        "slot is standard LongFast, node name is generic, "
         "position precision is none on public/emergency, and "
-        "upstream Meshtastic entities are admin-only in HA.")
+        "upstream Meshtastic entities are admin-only in HA. Every "
+        "member node must have its group's channel name/key in "
+        "the slot its bundle says; changing a group's slot means "
+        "re-provisioning its members and fixing their radios.")
     return checks

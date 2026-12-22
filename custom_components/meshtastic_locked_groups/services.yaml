@@ -4,6 +4,13 @@ create_group:
       required: true
       selector:
         text: {}
+    channel_slot:
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 7
+          mode: box
 
 add_member:
   fields:
@@ -88,3 +95,31 @@ send_plain_message:
 
 list_groups:
   fields: {}
+
+set_body_channel:
+  fields:
+    body_id:
+      required: true
+      selector:
+        text: {}
+    channel_slot:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 7
+          mode: box
+
+set_group_channel:
+  fields:
+    group_tag:
+      required: true
+      selector:
+        text: {}
+    channel_slot:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 7
+          mode: box

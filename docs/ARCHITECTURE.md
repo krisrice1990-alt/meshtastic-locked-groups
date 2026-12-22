@@ -55,10 +55,15 @@ proposed upstream.
    store per group tag; public and emergency histories separate.
    Records sealed under the group key/epoch; every epoch key kept
    sealed in HA storage so history survives any number of rotations.
-8. **More than 6 locked groups on one gateway** — built. One private
-   transport channel carries all groups, and public chat + emergency
-   warnings share one public channel (sorted by EMERGENCY: prefix),
-   so the gateway uses 2 of 8 slots and the rest stay free.
+8. **More than 6 locked groups on one gateway** — built. Locked
+   groups ride private transport slots assigned per body by the
+   top admin only: several bodies/groups share one slot (Fire +
+   Rescue + Ambulance all on Channel 2), another set uses another
+   slot, bodies move between slots without losing chats/members/
+   keys/history. Public chat + emergency warnings share one public
+   channel (sorted by EMERGENCY: prefix). Distinct channels are
+   capped by the 8 slots; groups are not. After a move, members
+   need a fresh bundle and that channel loaded on their nodes.
    The real limit becomes mesh airtime: every group message crosses
    the mesh twice (uplink + signed relay downlink). That double
    crossing is the design: the phone app is Meshtastic-network only

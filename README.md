@@ -49,10 +49,19 @@ integration. Not a fork: upstream owns the radio, this owns the locking.
   double crossing is the design. Internet/Starlink is only a
   fallback backhaul for a node segment that loses its mesh link to
   the other line (later step, not built); the app never uses it.
-- One private **transport channel** on the gateway carries every locked
-  group, so the number of groups is not limited by the radio's 8
-  channel slots. Gateway slots used: public/emergency + transport = 2,
-  freeing the other slots.
+- **Channel assignment is per body.** Fire, Rescue and Ambulance
+  each log in on the local setup page, set up their own body/chats,
+  and are locked out from each other. Only the top administrator
+  running the node assigns a body to a channel — heads/deputies
+  cannot change channel assignment at all, and see their channel
+  read-only. Several bodies/groups can share one private transport
+  slot (all three on Channel 2, say), and another set can use
+  another slot; the admin can reassign a body anytime, and moving
+  a body loses no chats, members, keys or history. Groups are not
+  limited by the radio's 8 slots — only distinct channels are.
+  **After a body moves channel, re-provision its members** (fresh
+  bundle showing the new channel) **and load that channel name/key
+  into that slot on their nodes**, or they will not hear it.
 
 ## How it hooks upstream
 
@@ -131,6 +140,10 @@ mesh to reconnect to Home Assistant (later step, not built).
 - `send_group_message` — send locked to one group.
 - `send_plain_message` — send on the public or emergency channel.
 - `list_groups` — groups and members, no secrets.
+- `set_body_channel` — admin assigns a whole body (all its chats)
+  to a private transport slot. Admin only.
+- `set_group_channel` — admin assigns a private chat / standalone
+  group to a slot. Body chats follow their body's channel.
 
 ## Limits, stated plain
 
@@ -205,7 +218,7 @@ relay always fires over the mesh, bundle paste is the only
 provisioning, and the signed mesh downlink is the only receive
 path. **Re-provision every member after upgrading** — old MLG1
 envelopes/bundles do not work, fresh bundles carry the server
-public key. Offline tests pass (42). Not live-proven yet on Home
+public key. Offline tests pass (46). Not live-proven yet on Home
 Assistant or radios; that live test is the verdict.
 
 ## Install (private, manual)
@@ -217,10 +230,12 @@ Assistant or radios; that live test is the verdict.
    - Public/emergency slot (default 0): the standard public channel,
      default LongFast name and default key. Do not rename it or set
      a custom key, or stock devices will not be on it.
-   - Transport slot (default 1): a private channel with its own key,
-     shared only by the gateway and member apps. Every locked group
-     travels on this one slot.
-   - Fallback slots (default 2-7): spare slots set to common public
+   - Transport slots (default slot 1 only): private channels with
+     their own keys, shared only by the gateway and member nodes.
+     Bodies/groups are assigned to these slots by the admin; add a
+     slot in the integration options only after setting that
+     channel up on the gateway and member radios.
+   - Fallback slots (default 2-7, minus any transport slots): spare slots set to common public
      channel names on the default key (`public`, `Public`,
      `Meshtastic`, `general`, local names), so a stock device on the
      wrong channel by mistake is still heard. A slot left unset or

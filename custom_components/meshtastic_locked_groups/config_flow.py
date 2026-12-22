@@ -1,10 +1,15 @@
 """Config flow: pick the gateway and its channel slots.
 
+Locked groups are assigned per body to a private transport slot:
+several groups share one slot, another set (fire/rescue/ambulance)
+uses another.  Allowed transport slots are listed here; default
+is slot 1 only until the admin adds more.
+
 Public chat and emergency warnings are both public, so they share one
 channel slot by default and are sorted into separate blocks by the
-EMERGENCY: prefix.  One private transport channel carries every locked
-group as app-locked envelopes.  That is two of the radio's eight slots,
-and the number of locked groups is not limited by channel slots.
+EMERGENCY: prefix.  Locked bodies/groups are assigned by the admin
+to private transport slots (several share one, another set uses
+another); groups are not limited by the radio's eight slots.
 Spare slots can be public fallback channels (the default LongFast
 channel first) so a stock device on the wrong channel by mistake is
 still detected and filed into public chat.
@@ -28,11 +33,13 @@ from .const import (
     CONF_HISTORY_SIZE,
     CONF_PUBLIC_CHANNEL,
     CONF_TRANSPORT_CHANNEL,
+    CONF_TRANSPORT_CHANNELS,
     DEFAULT_EMERGENCY_CHANNEL,
     DEFAULT_FALLBACK_CHANNELS,
     DEFAULT_HISTORY_SIZE,
     DEFAULT_PUBLIC_CHANNEL,
     DEFAULT_TRANSPORT_CHANNEL,
+    DEFAULT_TRANSPORT_CHANNELS,
     DOMAIN,
 )
 from .models import parse_channel_slots
@@ -62,6 +69,15 @@ def _schema(defaults: dict[str, Any]) -> vol.Schema:
             CONF_TRANSPORT_CHANNEL,
             default=defaults.get(CONF_TRANSPORT_CHANNEL, DEFAULT_TRANSPORT_CHANNEL),
         ): _CHANNEL,
+        vol.Optional(
+            CONF_TRANSPORT_CHANNELS,
+            description={
+                "suggested_value": ", ".join(
+                    str(n) for n in defaults.get(
+                        CONF_TRANSPORT_CHANNELS,
+                        DEFAULT_TRANSPORT_CHANNELS))
+            },
+        ): selector.TextSelector(),
         vol.Optional(
             CONF_FALLBACK_CHANNELS,
             description={
@@ -102,11 +118,23 @@ def _validate(user_input: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str
     if channels[2] in (channels[0], channels[1]):
         errors["base"] = "channels_must_differ"
     try:
+        transports = parse_channel_slots(
+            user_input.get(CONF_TRANSPORT_CHANNELS))
+    except ValueError:
+        transports = []
+        errors[CONF_TRANSPORT_CHANNELS] = "invalid_channel_list"
+    if not transports:
+        transports = [channels[2]]
+    if channels[2] not in transports:
+        errors[CONF_TRANSPORT_CHANNELS] = "default_not_allowed"
+    if set(transports) & {channels[0], channels[1]}:
+        errors[CONF_TRANSPORT_CHANNELS] = "transport_overlaps"
+    try:
         fallback = parse_channel_slots(user_input.get(CONF_FALLBACK_CHANNELS))
     except ValueError:
         fallback = []
         errors[CONF_FALLBACK_CHANNELS] = "invalid_channel_list"
-    if set(fallback) & set(channels):
+    if set(fallback) & ({channels[0], channels[1]} | set(transports)):
         errors[CONF_FALLBACK_CHANNELS] = "fallback_overlaps"
     nodes: list[int] = []
     raw_nodes = str(user_input.get(CONF_AUTHORIZED_EMERGENCY_NODES) or "")
@@ -122,6 +150,7 @@ def _validate(user_input: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str
         CONF_PUBLIC_CHANNEL: channels[0],
         CONF_EMERGENCY_CHANNEL: channels[1],
         CONF_TRANSPORT_CHANNEL: channels[2],
+        CONF_TRANSPORT_CHANNELS: transports,
         CONF_FALLBACK_CHANNELS: fallback,
         CONF_AUTHORIZED_EMERGENCY_NODES: nodes,
         CONF_HISTORY_SIZE: int(user_input[CONF_HISTORY_SIZE]),

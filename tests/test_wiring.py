@@ -40,7 +40,9 @@ def test_dispatch_exposes_offline_role_actions_only():
     for action in ("me", "create_group", "create_room", "rename",
                    "delete_room", "add_member", "remove_member",
                    "set_role", "rotate", "provision", "diagnostics",
-                   "audit", "create_private", "end_private"):
+                   "audit", "create_private", "end_private",
+                   "create_body", "set_body_channel",
+                   "set_group_channel"):
         assert f'action == "{action}"' in dispatch, action
     for gone in ("set_my_contact", "verify_email", "applications",
                  "decide_application", "mfa_requests", "mfa_reset",
@@ -62,6 +64,8 @@ def test_relay_does_not_store_history_twice():
 
 def test_setup_page_wires_admin_head_and_private_actions():
     for action in ("create_group", "create_private", "end_private",
+                   "create_body", "set_body_channel",
+                   "set_group_channel", "Channel",
                    "remove_member", "set_role", "provision",
                    "rename", "delete_room", "audit", "diagnostics"):
         assert action in SETUP_HTML, action

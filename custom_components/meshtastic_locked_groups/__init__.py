@@ -46,11 +46,13 @@ from .const import (
     CONF_HISTORY_SIZE,
     CONF_PUBLIC_CHANNEL,
     CONF_TRANSPORT_CHANNEL,
+    CONF_TRANSPORT_CHANNELS,
     DEFAULT_EMERGENCY_CHANNEL,
     DEFAULT_FALLBACK_CHANNELS,
     DEFAULT_HISTORY_SIZE,
     DEFAULT_PUBLIC_CHANNEL,
     DEFAULT_TRANSPORT_CHANNEL,
+    DEFAULT_TRANSPORT_CHANNELS,
     DOMAIN,
     EVENT_MESSAGE,
     STORAGE_VERSION,
@@ -81,6 +83,19 @@ class LockedGroupsManager:
         self.transport_channel = int(
             config.get(CONF_TRANSPORT_CHANNEL, DEFAULT_TRANSPORT_CHANNEL)
         )
+        # Allowed private transport slots groups/bodies may be
+        # assigned to.  Default: only the default slot, until the
+        # admin adds more in options (and sets those channels up
+        # on the gateway/member radios by hand).
+        try:
+            self.transport_channels = parse_channel_slots(
+                config.get(CONF_TRANSPORT_CHANNELS,
+                           DEFAULT_TRANSPORT_CHANNELS))
+        except ValueError:
+            self.transport_channels = [self.transport_channel]
+        if self.transport_channel not in self.transport_channels:
+            self.transport_channels = sorted(
+                {*self.transport_channels, self.transport_channel})
         self.public_channel = int(config.get(CONF_PUBLIC_CHANNEL, DEFAULT_PUBLIC_CHANNEL))
         self.emergency_channel = int(
             config.get(CONF_EMERGENCY_CHANNEL, DEFAULT_EMERGENCY_CHANNEL)
@@ -107,7 +122,7 @@ class LockedGroupsManager:
                          "fallback_rebroadcasts": 0, "locked_accepted": 0,
                          "relay_sent": 0, "part_sets_dropped": 0,
                          "part_sets_expired": 0,
-                         "signed_emergency_verified": 0}
+                         "signed_emergency_verified": 0, "wrong_slot_arrivals": 0}
         # HA signing key: private seed only in HA storage, never in
         # bundles/diagnostics/logs/setup page.  Public key goes in
         # bundles + me payload so apps verify every relay.
@@ -188,11 +203,159 @@ class LockedGroupsManager:
 
     # -- group administration ---------------------------------------------
 
-    async def async_create_group(self, name: str) -> Group:
-        group = create_group(name)
+    def effective_channel_slot(self, group: Group) -> int:
+        """Slot this group's locked traffic rides.  Channel is
+        assigned per body by the admin; every chat in the body
+        carries the body's slot.  None = default transport slot
+        (existing groups migrate to that)."""
+        return (group.channel_slot if group.channel_slot is not None
+                else self.transport_channel)
+
+    def _validate_channel_slot(self, slot: Any) -> int:
+        try:
+            slot = int(slot)
+        except (TypeError, ValueError):
+            raise HomeAssistantError("channel slot must be a number 0-7")
+        if slot not in self.transport_channels:
+            raise HomeAssistantError(
+                f"channel slot {slot} is not an allowed transport "
+                f"slot {self.transport_channels}; add it in the "
+                "integration options and set that channel up on "
+                "the gateway/member radios first")
+        if slot in (self.public_channel, self.emergency_channel):
+            raise HomeAssistantError(
+                "channel slot clashes with public/emergency")
+        if slot in self.fallback_channels:
+            raise HomeAssistantError(
+                "channel slot is a public fallback slot; remove it "
+                "from fallback channels in the integration options")
+        return slot
+
+    async def async_set_transport_channels(
+            self, actor: str, is_admin: bool, slots: Any) -> dict:
+        """Admin adds/removes allowed transport slots from the
+        signed-in setup page — no config file/YAML step.  Radio
+        channels still must be set up by hand on gateway/nodes."""
+        if not is_admin:
+            raise Unauthorized
+        try:
+            parsed = parse_channel_slots(slots)
+        except ValueError:
+            raise HomeAssistantError(
+                "transport channels must be slot numbers 0-7, "
+                "comma-separated")
+        if not parsed:
+            raise HomeAssistantError("keep at least one transport slot")
+        if self.transport_channel not in parsed:
+            raise HomeAssistantError(
+                f"default transport slot {self.transport_channel} "
+                "must stay in the allowed list")
+        clash = sorted(set(parsed) & {self.public_channel,
+                                      self.emergency_channel})
+        if clash:
+            raise HomeAssistantError(
+                f"transport slot(s) {clash} clash with "
+                "public/emergency")
+        overlap = sorted(set(parsed) & self.fallback_channels)
+        if overlap:
+            raise HomeAssistantError(
+                f"transport slot(s) {overlap} are public fallback "
+                "slots; remove them from fallback in integration "
+                "options first")
+        in_use = {self.effective_channel_slot(g)
+                  for g in self.groups.values() if not g.ended}
+        missing = sorted(in_use - set(parsed))
+        if missing:
+            raise HomeAssistantError(
+                f"slot(s) {missing} still have bodies/groups on "
+                "them; move those bodies first")
+        self.transport_channels = parsed
+        # Persist into entry options so it survives restart.
+        try:
+            self.hass.config_entries.async_update_entry(
+                self.entry,
+                options={**self.entry.options,
+                         CONF_TRANSPORT_CHANNELS: parsed})
+        except Exception:
+            pass  # runtime list still applies until restart
+        self.audit(actor, "set_transport_channels",
+                   detail=f"slots {parsed}")
+        await self.async_save_state()
+        return {"transport_channels": parsed,
+                "next": "set each new channel up by hand on the "
+                        "gateway and member radios"}
+
+    async def async_set_body_channel(self, actor: str, is_admin: bool,
+                                     body_id: str, slot: Any) -> dict:
+        """Admin assigns a whole body to a channel.  Heads manage
+        their own body/chats/members but cannot see or change
+        another body, and cannot change any channel assignment."""
+        if not is_admin:
+            raise Unauthorized
+        slot = self._validate_channel_slot(slot)
+        rooms = [g for g in self.groups.values()
+                 if (g.body_id or g.tag_hex) == body_id
+                 and g.kind == "group"]
+        if not rooms:
+            raise HomeAssistantError("unknown body")
+        for room in rooms:
+            room.channel_slot = slot
+        self.audit(actor, "set_body_channel", target=body_id,
+                   body_id=body_id, detail=f"channel {slot}")
+        await self.async_save_state()
+        return {"body_id": body_id, "channel_slot": slot,
+                "groups_moved": len(rooms),
+                "next": "members need a fresh bundle showing the "
+                        "new channel, and their node must have "
+                        "that channel name/key in that slot"}
+
+    async def async_set_group_channel(self, actor: str, is_admin: bool,
+                                      group: Group, slot: Any) -> dict:
+        """Admin only.  For private chats / standalone groups;
+        body chats follow their body's channel (use
+        set_body_channel so a body never splits across slots)."""
+        if not is_admin:
+            raise Unauthorized
+        if group.kind == "group" and group.body_id and \
+                group.body_id != group.tag_hex:
+            raise HomeAssistantError(
+                "this chat follows its body's channel; assign the "
+                "whole body instead")
+        slot = self._validate_channel_slot(slot)
+        group.channel_slot = slot
+        self.audit(actor, "set_group_channel", target=group.tag_hex,
+                   body_id=group.body_id or group.tag_hex,
+                   detail=f"channel {slot}")
+        await self.async_save_state()
+        return {"group_tag": group.tag_hex, "channel_slot": slot}
+
+    async def async_create_group(self, name: str,
+                                 channel_slot: Any = None) -> Group:
+        slot = (self._validate_channel_slot(channel_slot)
+                if channel_slot is not None else None)
+        group = create_group(name, channel_slot=slot)
         while group.tag in self.groups:  # 4-byte tag collision guard
-            group = create_group(name)
+            group = create_group(name, channel_slot=slot)
         self.groups[group.tag] = group
+        await self.async_save_state()
+        return group
+
+    async def async_create_body(self, actor: str, name: str,
+                                member_name: str = "") -> Group:
+        """A logged-in head sets up their own body (Fire/Rescue/
+        Ambulance): they become its head, locked out from every
+        other body.  Channel starts on the default transport
+        slot until Kris/admin assigns the body its channel."""
+        if not actor:
+            raise Unauthorized
+        group = create_group(name.strip() or "Body")
+        while group.tag in self.groups:
+            group = create_group(name.strip() or "Body")
+        self.groups[group.tag] = group
+        group.add_member(member_name.strip() or name.strip() or "Head",
+                         user_id=actor, role="head")
+        self.audit(actor, "create_body", target=group.tag_hex,
+                   body_id=group.body_id)
         await self.async_save_state()
         return group
 
@@ -322,7 +485,8 @@ class LockedGroupsManager:
             raise Unauthorized
         bundle = group.claim_bundle(
             member, actor, reissue=reissue,
-            server_public_key=self.signing_public_key)
+            server_public_key=self.signing_public_key,
+            channel_slot=self.effective_channel_slot(group))
         if bundle is None:
             raise HomeAssistantError(
                 "bundle already shown; a head or admin must reissue it")
@@ -337,10 +501,12 @@ class LockedGroupsManager:
                                 base: Group, name: str) -> Group:
         self._require(actor, is_admin, "create_room", base)
         room = create_group(name, body_id=base.body_id or base.tag_hex,
-                            body_name=base.body_name or base.name)
+                            body_name=base.body_name or base.name,
+                            channel_slot=base.channel_slot)
         while room.tag in self.groups:
             room = create_group(name, body_id=base.body_id or base.tag_hex,
-                                body_name=base.body_name or base.name)
+                                body_name=base.body_name or base.name,
+                                channel_slot=base.channel_slot)
         self.groups[room.tag] = room
         # The head who creates a room is head of it too.
         creator = self.member_for_user(base, actor)
@@ -400,7 +566,8 @@ class LockedGroupsManager:
 
     async def async_create_private(self, actor: str, is_admin: bool,
                                    name: str,
-                                   members: list[dict]) -> dict:
+                                   members: list[dict],
+                                   channel_slot: Any = None) -> dict:
         """Admin/head creates a private chat offline.
 
         No lookup, no request, no internet: the admin/head names
@@ -421,15 +588,26 @@ class LockedGroupsManager:
         # is no history read surface at all).
         head_bodies = sorted(self.bodies_with_role(actor, ("head",)))
         body_id = head_bodies[0] if head_bodies and not is_admin else ""
+        # Private chat channel: explicit admin slot wins; a head's
+        # private chat rides their body's channel; else default.
+        slot = None
+        if channel_slot is not None:
+            if not is_admin:
+                raise Unauthorized
+            slot = self._validate_channel_slot(channel_slot)
+        elif body_id:
+            base = next((g for g in self.groups.values()
+                         if (g.body_id or g.tag_hex) == body_id), None)
+            slot = base.channel_slot if base is not None else None
         group = create_group(name.strip() or "Private chat",
                              body_id=body_id,
                              body_name="Private chat" if body_id else "",
-                             kind="private")
+                             kind="private", channel_slot=slot)
         while group.tag in self.groups:
             group = create_group(name.strip() or "Private chat",
                                  body_id=body_id,
                                  body_name="Private chat" if body_id else "",
-                                 kind="private")
+                                 kind="private", channel_slot=slot)
         self.groups[group.tag] = group
         created = []
         for spec, member_name in zip(members, names):
@@ -486,6 +664,7 @@ class LockedGroupsManager:
                 "body_id": group.body_id or group.tag_hex,
                 "body_name": group.body_name or group.name,
                 "kind": group.kind, "epoch": group.epoch,
+                "channel_slot": self.effective_channel_slot(group),
                 "ended": group.ended,
                 "my_role": "admin" if is_admin else
                            (body_role or (member.role if member else None)),
@@ -495,6 +674,8 @@ class LockedGroupsManager:
                                in ("head", "deputy")) else [],
             })
         return {"is_admin": is_admin, "groups": groups,
+                "transport_channels": list(self.transport_channels),
+                "default_channel_slot": self.transport_channel,
                 "server_public_key": base64.b64encode(
                     self.signing_public_key).decode("ascii"),
                 "server_key_fingerprint": protocol.key_fingerprint(
@@ -505,7 +686,21 @@ class LockedGroupsManager:
         beyond what an admin already sees in listings."""
         bodies = {(g.body_id or g.tag_hex) for g in self.groups.values()
                   if g.kind == "group"}
+        groups_per_slot: dict[int, int] = {}
+        for g in self.groups.values():
+            if not g.ended:
+                slot = self.effective_channel_slot(g)
+                groups_per_slot[slot] = groups_per_slot.get(slot, 0) + 1
         return {
+            "transport_channels": list(self.transport_channels),
+            "default_channel_slot": self.transport_channel,
+            "groups_per_channel_slot": {
+                str(slot): count for slot, count in
+                sorted(groups_per_slot.items())},
+            "relay_per_channel_slot": {
+                key.removeprefix("relay_slot_"): value
+                for key, value in sorted(self.counters.items())
+                if key.startswith("relay_slot_")},
             "groups": sum(1 for g in self.groups.values()
                           if g.kind == "group" and not g.ended),
             "bodies": len(bodies),
@@ -526,6 +721,8 @@ class LockedGroupsManager:
                 public_channel=self.public_channel,
                 emergency_channel=self.emergency_channel,
                 transport_channel=self.transport_channel,
+                transport_channels=self.transport_channels,
+                groups_per_slot=groups_per_slot,
                 fallback_channels=self.fallback_channels,
                 authorized_emergency_nodes=
                 self.authorized_emergency_nodes,
@@ -578,10 +775,12 @@ class LockedGroupsManager:
         )
         group.downlink_counter += len(envelopes)
         await self.async_save_state()
+        slot = self.effective_channel_slot(group)
         for envelope in envelopes:
-            await self._async_send_mesh_text(
-                envelope, self.transport_channel)
+            await self._async_send_mesh_text(envelope, slot)
         self.counters["relay_sent"] += 1
+        key = f"relay_slot_{slot}"
+        self.counters[key] = self.counters.get(key, 0) + 1
         if store_history:
             await self._async_store_group_record(
                 group, sender_member_id=sender_member_id, text=text,
@@ -621,8 +820,9 @@ class LockedGroupsManager:
     async def async_rotate_group(self, group: Group) -> int:
         envelopes = group.rotate_key()
         await self.async_save_state()
+        slot = self.effective_channel_slot(group)
         for envelope in envelopes:
-            await self._async_send_mesh_text(envelope, self.transport_channel)
+            await self._async_send_mesh_text(envelope, slot)
         return len(envelopes)
 
     # -- receiving ---------------------------------------------------------
@@ -677,10 +877,11 @@ class LockedGroupsManager:
         except protocol.ProtocolError:
             envelope = None
         if envelope is not None:
-            await self._async_handle_transport(message, from_node, packet_id)
+            await self._async_handle_transport(
+                message, from_node, packet_id, channel)
             return
-        if channel == self.transport_channel:
-            return  # plain text on the private channel: never filed public
+        if channel in self.transport_channels:
+            return  # plain text on a private channel: never filed public
         if channel in (
             self.public_channel, self.emergency_channel
         ) or channel in self.fallback_channels:
@@ -773,7 +974,8 @@ class LockedGroupsManager:
         await self._async_send_mesh_text(wire, channel)
 
     async def _async_handle_transport(
-        self, message: str, from_node: Any, packet_id: Any
+        self, message: str, from_node: Any, packet_id: Any,
+        arrival_channel: Any = None
     ) -> None:
         try:
             envelope = protocol.parse(message)
@@ -789,6 +991,13 @@ class LockedGroupsManager:
             self.counters["unknown_group"] += 1
             _LOGGER.debug("Locked message for unknown group tag; dropped")
             return
+        # Valid envelope on the wrong slot is still accepted
+        # (authenticated by its keys) and relayed back on the
+        # group's ASSIGNED slot, never the arrival slot.
+        if (isinstance(arrival_channel, int)
+                and arrival_channel
+                != self.effective_channel_slot(group)):
+            self.counters["wrong_slot_arrivals"] += 1
         member = group.members.get(envelope.member_id)
         if member is None or member.revoked:
             _LOGGER.warning(
@@ -879,11 +1088,15 @@ async def _async_require_admin(hass: HomeAssistant, call: ServiceCall) -> None:
 def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> None:
     async def create_group_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
-        group = await manager.async_create_group(call.data["name"])
+        group = await manager.async_create_group(
+            call.data["name"],
+            channel_slot=call.data.get("channel_slot"))
         manager.audit(call.context.user_id or "system", "create_group",
                       target=group.tag_hex, body_id=group.body_id)
         await manager.async_save_state()
-        return {"group_tag": group.tag_hex, "name": group.name, "epoch": group.epoch}
+        return {"group_tag": group.tag_hex, "name": group.name,
+                "epoch": group.epoch,
+                "channel_slot": manager.effective_channel_slot(group)}
 
     async def add_member_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
@@ -897,7 +1110,8 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
         # asked, for handing to that member in person / by QR.
         bundle = group.claim_bundle(
             member, call.context.user_id or "system",
-            server_public_key=manager.signing_public_key)
+            server_public_key=manager.signing_public_key,
+            channel_slot=manager.effective_channel_slot(group))
         manager.audit(call.context.user_id or "system", "add_member",
                       target=str(member.member_id),
                       body_id=group.body_id or group.tag_hex)
@@ -947,13 +1161,41 @@ def _register_services(hass: HomeAssistant, manager: LockedGroupsManager) -> Non
         await _async_require_admin(hass, call)
         await manager.async_send_plain(call.data["channel_kind"], call.data["text"])
 
+    async def set_body_channel_service(call: ServiceCall) -> dict[str, Any]:
+        await _async_require_admin(hass, call)
+        return await manager.async_set_body_channel(
+            call.context.user_id or "system", True,
+            call.data["body_id"], call.data["channel_slot"])
+
+    async def set_group_channel_service(call: ServiceCall) -> dict[str, Any]:
+        await _async_require_admin(hass, call)
+        group = manager.group_by_tag_hex(call.data["group_tag"])
+        return await manager.async_set_group_channel(
+            call.context.user_id or "system", True, group,
+            call.data["channel_slot"])
+
     async def list_groups_service(call: ServiceCall) -> dict[str, Any]:
         await _async_require_admin(hass, call)
-        return {"groups": [g.public_dict() for g in manager.groups.values()]}
+        groups = []
+        for g in manager.groups.values():
+            entry = g.public_dict()
+            entry["channel_slot"] = manager.effective_channel_slot(g)
+            groups.append(entry)
+        return {"groups": groups}
 
     services = [
         ("create_group", create_group_service,
-         vol.Schema({vol.Required("name"): cv.string}), SupportsResponse.ONLY),
+         vol.Schema({vol.Required("name"): cv.string,
+                     vol.Optional("channel_slot"): vol.Coerce(int)}),
+         SupportsResponse.ONLY),
+        ("set_body_channel", set_body_channel_service,
+         vol.Schema({vol.Required("body_id"): cv.string,
+                     vol.Required("channel_slot"): vol.Coerce(int)}),
+         SupportsResponse.ONLY),
+        ("set_group_channel", set_group_channel_service,
+         vol.Schema({vol.Required("group_tag"): cv.string,
+                     vol.Required("channel_slot"): vol.Coerce(int)}),
+         SupportsResponse.ONLY),
         ("add_member", add_member_service,
          vol.Schema({
              vol.Required("group_tag"): cv.string,
@@ -1020,6 +1262,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     for service in (
         "create_group", "add_member", "revoke_member", "rotate_group_key",
         "send_group_message", "send_plain_message", "list_groups",
+        "set_body_channel", "set_group_channel",
     ):
         hass.services.async_remove(DOMAIN, service)
     return True

@@ -67,7 +67,7 @@ async function loadMe(scroll=true){
   document.getElementById('workBox').hidden=false;
   let h='';
   (me.groups||[]).forEach(g=>{
-    h+='<p><b>'+esc(g.name)+'</b> ('+esc(g.kind)+', epoch '+g.epoch+', you: '+esc(g.my_role)+')</p>';
+    h+='<p><b>'+esc(g.name)+'</b> ('+esc(g.kind)+', epoch '+g.epoch+', you: '+esc(g.my_role)+')<br><small>Body: '+esc(g.body_name)+' — Channel '+g.channel_slot+'</small></p>';
     (g.members||[]).forEach(m=>{h+='<small>#'+m.member_id+' '+esc(m.name)+
       ' ('+esc(m.role)+(m.revoked?', revoked':'')+')</small><br>'});
     if(g.my_role==='head'||g.my_role==='deputy'||me.is_admin){
@@ -77,6 +77,10 @@ async function loadMe(scroll=true){
       h+='<button onclick="renameGroup(\\''+g.group_tag+'\\')">Rename</button>';
       h+='<button onclick="act(\\'audit\\',{body_id:\\''+g.body_id+'\\'})">Body audit log</button>';
     }
+    if(me.is_admin){
+      h+='<button onclick="setBodyChannel(\\''+g.body_id+'\\')">Assign this body to a channel (admin)</button>';
+      if(g.kind==='private')h+='<button onclick="setGroupChannel(\\''+g.group_tag+'\\')">Assign this private chat to a channel (admin)</button>';
+    }
     if(g.my_role==='head'||me.is_admin){
       h+='<button onclick="createRoom(\\''+g.group_tag+'\\')">Create room in this body</button>';
       h+='<button onclick="deleteRoom(\\''+g.group_tag+'\\')">Delete room</button>';
@@ -85,9 +89,11 @@ async function loadMe(scroll=true){
       h+='<button onclick="endPrivate(\\''+g.group_tag+'\\')">End private chat</button>';
     }
   });
+  h+='<button onclick="createBody()">Set up my body (Fire / Rescue / Ambulance)</button>';
   if(me.is_admin){
     h+='<button onclick="createGroup()">Create group / body</button>';
     h+='<button onclick="setupCheck()">Setup check / diagnostics</button>';
+    h+='<button onclick="setTransportChannels()">Allowed transport channels (admin)</button>';
     h+='<button onclick="act(\\'audit\\')">Audit log</button>';
   }
   if(me.is_admin||(me.groups||[]).some(g=>g.my_role==='head')){
@@ -110,8 +116,19 @@ function addMember(tag){const n=prompt('Member name');if(!n)return;
   act('add_member',{group_tag:tag,name:n,user_id:u});}
 function createRoom(tag){const n=prompt('Room name');if(n)
   act('create_room',{group_tag:tag,name:n});}
-function createGroup(){const n=prompt('Group / body name');if(n)
-  act('create_group',{name:n});}
+function createGroup(){const n=prompt('Group / body name');if(!n)return;
+  const c=prompt('Channel slot (blank = default)');
+  act('create_group',c?{name:n,channel_slot:Number(c)}:{name:n});}
+function createBody(){const n=prompt('Your body name, e.g. Fire Department');if(!n)return;
+  const m=prompt('Your name as head');if(!m)return;
+  act('create_body',{name:n,member_name:m});
+  alert('Your body starts on the default channel. The admin assigns your body its channel; you run only your own body and chats.');}
+function setTransportChannels(){const c=prompt('Allowed private transport channel slots, comma-separated, e.g. 1,2. Set each channel up on the gateway/member radios by hand.');if(c)
+  act('set_transport_channels',{transport_channels:c});}
+function setBodyChannel(body){const c=prompt('Channel slot for this whole body (all its chats ride it). Members then need a fresh bundle and that channel in that slot on their node.');if(c)
+  act('set_body_channel',{body_id:body,channel_slot:Number(c)});}
+function setGroupChannel(tag){const c=prompt('Channel slot for this private chat');if(c)
+  act('set_group_channel',{group_tag:tag,channel_slot:Number(c)});}
 function createPrivate(){
   const a=prompt('First person name');if(!a)return;
   const b=prompt('Second person name');if(!b)return;

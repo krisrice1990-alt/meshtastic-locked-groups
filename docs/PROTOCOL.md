@@ -148,3 +148,16 @@ JSON returned once when a member is provisioned:
 
 It contains secrets. In person / QR only, never over the mesh, never in
 a public post or repo.
+
+
+## Channel assignment
+
+Channel is assigned per body by the top admin only. The bundle
+carries `channel_slot`; the app sends that group's uplinks on
+that slot and shows "Channel N". The integration accepts a valid
+envelope on any slot (authenticated by its keys), counts
+wrong-slot arrivals, and relays back on the group's assigned
+slot. Rotation key updates go on the assigned slot. Old bundles
+without `channel_slot` default to slot 1. After a body moves
+channel, members must be re-provisioned and load that channel
+name/key into that slot on their nodes.
